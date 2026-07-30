@@ -1,0 +1,12 @@
+<mujoco model="gum_box">
+  <compiler meshdir="/persistent/mujoco_scanned_objects/models/Wrigley_Orbit_Mint_Variety_18_Count" autolimits="true"/>
+  <worldbody>
+    <body name="gum_box">
+      <geom type="mesh" mesh="gum_box_mesh" rgba="0.8 0.8 0.8 1"/>
+      <freejoint/>
+    </body>
+  </worldbody>
+  <asset>
+    <mesh name="gum_box_mesh" file="model.obj" scale="1.5 1.5 1.5"/>
+  </asset>
+</mujoco>

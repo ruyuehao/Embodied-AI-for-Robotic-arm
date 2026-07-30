@@ -1,0 +1,35 @@
+# AI 模型权重（不上传）
+models/
+*.safetensors
+*.bin
+*.pth
+*.ckpt
+*.pt
+*.onnx
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+
+# 环境
+rdna/
+.venv/
+venv/
+env/
+
+# Genesis 源码（可单独 install）
+Genesis/
+
+# 视频输出
+*.mp4
+task_output.mp4
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

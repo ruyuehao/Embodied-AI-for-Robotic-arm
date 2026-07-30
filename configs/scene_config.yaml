@@ -1,0 +1,26 @@
+# 书桌整理场景配置
+# 所有坐标单位为米，角度为弧度
+
+scene:
+  # 桌面
+  table_size: [0.9, 0.6, 0.05]        # 缩小，物体更集中
+  table_position: [0.50, 0.0, 0.78]   # 桌面在机械臂前方可及范围
+
+  # 滑轨
+  rail_length: 1.0                      # 行程 1.0m
+  rail_position: [0.0, -0.5, 0.0]      # 桌面前方
+
+  # 域随机化
+  num_objects: [5, 8]                   # 每次 reset 随机选 5-8 个
+  spawn_range_x: [0.15, 0.85]           # 宽：滑轨覆盖全桌面x轴
+  spawn_range_y: [-0.12, 0.12]          # 窄：机械臂y轴可及范围
+
+  # 相机（低角度侧前方，物体更大）
+  camera_position: [0.55, -0.9, 1.2]
+  camera_lookat: [0.50, 0.0, 0.82]
+  camera_fov: 55.0
+  camera_resolution: [640, 480]
+
+  # 物理
+  sim_dt: 0.002                         # 500Hz
+  gravity: [0.0, 0.0, -9.81]

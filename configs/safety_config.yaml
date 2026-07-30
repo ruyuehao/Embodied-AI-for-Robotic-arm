@@ -1,0 +1,27 @@
+# 安全层配置：动作过滤、边界检查、看门狗
+
+safety:
+  # 速度限制
+  velocity:
+    max_joint_velocity: 1.5         # 最大关节速度 (rad/s)
+    max_end_effector_velocity: 0.5  # 末端最大速度 (m/s)
+
+  # 工作空间边界 (m)
+  workspace:
+    x: [-0.5, 0.5]
+    y: [-0.5, 0.5]
+    z: [ 0.0, 0.8]
+
+  # 奇异点检测
+  singularity:
+    enabled: true
+    condition_number_threshold: 50.0
+
+  # 看门狗
+  watchdog:
+    vla_timeout: 0.1                # VLA 推理超时 (s)，超过触发 E-Stop
+    llm_timeout: 30.0               # LLM 推理超时 (s)
+
+  # E-Stop 行为
+  estop:
+    action: "hold_position"         # hold_position / gravity_compensation / zero_torque

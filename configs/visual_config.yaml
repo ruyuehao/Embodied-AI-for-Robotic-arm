@@ -1,0 +1,28 @@
+# 视觉处理配置：Qwen3-VL 图像预处理与 Token 控制
+
+visual:
+  # 输入图像规格（SmolVLA 期望 256×256）
+  camera:
+    resolution: [256, 256]          # [height, width] — 匹配 SmolVLA input_features
+    channels: 3                     # RGB
+    num_cameras: 3                  # SmolVLA base 期望 3 个相机视角
+
+  # 感知寄存器 (环形缓冲区)
+  ring_buffer:
+    capacity: 5                     # 保留最近 N 帧
+    dtype: "uint8"                  # 存储精度
+
+  # Qwen3-VL 图像 Token 限制 (低延迟优化)
+  qwen3_vl:
+    # min_pixels / max_pixels 控制生成的视觉 Token 数量
+    # 公式: num_visual_tokens ≈ pixels / (28*28)
+    min_pixels: 200704              # 256 * 28 * 28 ≈ 256 visual tokens
+    max_pixels: 802816              # 512 * 28 * 28 ≈ 1024 visual tokens
+    resize_mode: "bilinear"         # bilinear / bicubic
+
+  # 预处理管线
+  preprocess:
+    normalize:
+      mean: [0.5, 0.5, 0.5]        # Qwen3-VL 原生归一化 → [-1, 1]
+      std:  [0.5, 0.5, 0.5]
+    dtype: "float16"               # 半精度节省显存

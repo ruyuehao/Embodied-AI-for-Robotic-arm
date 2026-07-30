@@ -1,0 +1,49 @@
+# 物体放置防穿模 ·
+
+## 目标
+消除 `reset()` 域随机化后物体「插桌 / 互插 / 悬空」三类穿模。改动限定在 `mine/` 场景层，不碰机器人、任务、训练逻辑。
+
+## 技术栈
+- Genesis（GPU 后端 `gs.gpu`）+ Python + torch
+- 关键 API：`entity.get_AABB()` 返回世界轴对齐包围盒 `[min,max]`；`set_pos/set_quat(..., relative=False)` 用绝对坐标消除版本歧义
+- 参照：ManiSkill `UniformPlacementSampler`（拒绝采样防交叠）、Genesis AABB 接地范式
+
+## 根因
+`reset()` 用魔法常量 `z_offset` 定高、纯随机 xy 不防交叠、随机旋转后不重算 z → 域随机化天然产出穿模。
+
+## 实施方案（三轴）
+
+**轴1 落面 — AABB 接地（修悬空/插桌）**
+```python
+e.set_quat(quat, relative=False)            # 先转，旋转改变底面与足迹
+e.set_pos([x, y, 0.0], relative=False)       # 临时归零 z，使 aabb.min_z == 原点→底 偏移
+aabb = e.get_AABB()
+z = table_top - float(aabb[0][2]) + margin    # 让最低点精确贴桌面
+e.set_pos([x, y, z], relative=False)
+```
+弃用 `objects.py` 里的 `z_offset` 常量，高度全部由包围盒推导。
+
+**轴2 防交叠 — 拒绝采样（修互插，对齐 ManiSkill）**
+```python
+placed = []   # 已放物体水平足迹圆 (x, y, r)
+for obj, e in selected:
+    for _ in range(max_trials):
+        x = uniform(*spawn_x); y = uniform(*spawn_y)
+        if all(dist((x,y),(px,py)) > r+pr+gap for px,py,pr in placed):
+            break
+    placed.append((x, y, footprint_radius(e)))   # r 取旋转后 AABB 的 xy 半幅
+```
+
+**轴3 残差 — 物理落定 + 穿模自检**
+- 放置完成后 `scene.step()` 连续 20 步（带阻尼）让接触求解器吃平残余重叠。
+- `reset()` 末尾自检：断言所有物体 `aabb[0][2] >= table_top - eps`；任意两两 AABB 重叠深度超阈值则记录并告警，把你肉眼看到的穿模量化成数字。
+
+**随机化范围纪律**
+`SceneConfig` 新增分组字段：`visual`（颜色/纹理/光照，宽随机）、`pose`（位置/旋转，中范围）、`physics`（质量/摩擦，窄随机，预留 SysID 实测定中心）。ADR 列为后续扩展方向。
+
+## 改动文件
+- `mine/desk_scene.py`：重写 `reset()` 放置逻辑（轴1+2+3+自检）；新增 `_ground_and_place()`、`_footprint_radius()`、`_self_check()`；`SceneConfig` 加 `settle_steps=30`、`gap`、`visual/pose/physics` 分组。
+- `mine/objects.py`：`DeskObject.z_offset` 弃用，改由 AABB 推导。
+- 不动 `scene_plan.txt`、`view_scene_mesh.ipynb`（自检后借后者渲染复核）。
+
+核心就是三轴组合修防穿模（AABB 接地 + 拒绝采样防交叠 + 物理落定与自检），范围锁定不改堆叠，落定 20 步。
