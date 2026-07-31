@@ -41,7 +41,7 @@ OBJECT_CATALOG: list[DeskObject] = [
                path=f"{ASSETS}/gum_box.xml", z_offset=0.04, can_tip_over=True),
     DeskObject(name="nutrition book", target_zone="desk", obj_type="mjcf",
                path=f"{ASSETS}/book.xml", z_offset=0.02, can_tip_over=False,
-               scale=0.7),
+               scale=0.5),
     DeskObject(name="Nintendo 3DS game case", target_zone="desk", obj_type="mjcf",
                path=f"{ASSETS}/nintendo_3ds.xml", z_offset=0.01, can_tip_over=False),
     DeskObject(name="House of Cards DVD case", target_zone="desk", obj_type="mjcf",
@@ -60,11 +60,28 @@ OBJECT_CATALOG: list[DeskObject] = [
 @dataclass
 class TargetZone:
     name: str
-    mesh_path: str            # .glb 文件（固定不动，用 Mesh）
+    zone_type: str            # "mesh" (用 glb) | "box" (彩色垫板)
+    mesh_path: str            # mesh 类型: .glb 文件; box 类型可为空
     base_position: list[float]
     random_range: float
+    size: tuple = (0.04, 0.04, 0.04)   # box 类型尺寸
+    color: tuple = (0.3, 0.6, 0.8, 1.0)  # box 类型颜色
+    scale: float = 1.0        # mesh 类型缩放 (笔筒缩小用)
 
 TARGET_ZONES: list[TargetZone] = [
-    TargetZone(name="pen_holder", mesh_path=f"{CUSTOM}/penbox.glb",
-               base_position=[0.65, 0.18, 0.025], random_range=0.03),
+    # 笔筒: 桌面右后, 缩到现实尺寸 (原始 glb 偏大)
+    TargetZone(name="pen_holder", zone_type="mesh",
+               mesh_path=f"{CUSTOM}/penbox.glb",
+               base_position=[0.30, 0.20, 0.025], random_range=0.03,
+               scale=0.05),
+    # 托盘: 杂物收纳目标区 (彩色垫板, 桌面右前)
+    TargetZone(name="tray", zone_type="box",
+               mesh_path="",
+               base_position=[0.30, -0.16, 0.0], random_range=0.04,
+               size=(0.28, 0.20, 0.015), color=(0.85, 0.85, 0.75, 1.0)),
+    # 书堆区: 书刊归位目标区 (彩色垫板, 桌面左后)
+    TargetZone(name="book_zone", zone_type="box",
+               mesh_path="",
+               base_position=[-0.30, 0.16, 0.0], random_range=0.05,
+               size=(0.30, 0.24, 0.015), color=(0.6, 0.5, 0.4, 1.0)),
 ]

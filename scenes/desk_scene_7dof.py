@@ -30,21 +30,21 @@ class SceneConfig7DoF:
     rail_position: tuple = (0.0, -0.5, 0.0)
     # ---- 域随机化 ----
     num_objects: tuple = (6, 10)
-    spawn_range_x: tuple = (-0.35, 0.35)
-    spawn_range_y: tuple = (-0.15, 0.15)
+    spawn_range_x: tuple = (-0.20, 0.20)   # 避开目标区(笔筒/tray/书堆), 只在桌面中央区
+    spawn_range_y: tuple = (-0.10, 0.10)
     max_rotation_xy: float = 0.3
     gap: float = 0.01
     settle_steps: int = 8
     max_placement_retries: int = 50
     # ---- 相机 ----
-    cam_top_pos: tuple = (0.0, 0.0, 1.5)
-    cam_top_lookat: tuple = (0.0, 0.0, 0.05)
-    cam_side_pos: tuple = (0.0, 1.0, 0.8)
-    cam_side_lookat: tuple = (0.0, 0.0, 0.40)
-    cam_fov: float = 50.0
+    cam_top_pos: tuple = (0.0, -0.15, 2.0)    # 抬高+后移, 完整俯拍导轨+机械臂
+    cam_top_lookat: tuple = (0.0, -0.15, 0.05)
+    cam_side_pos: tuple = (0.0, 1.7, 1.0)     # 拉远, 完整侧拍机械臂(0~1.1m 高)
+    cam_side_lookat: tuple = (0.0, -0.1, 0.35)
+    cam_fov: float = 55.0
     cam_resolution: tuple = (640, 480)
     # ---- 物理 ----
-    sim_dt: float = 0.002
+    sim_dt: float = 0.01     # 官方 grasp 示例用 dt=0.01; 0.002 太慢, 机械臂收敛不完
     gravity: tuple = (0.0, 0.0, -9.81)
 
 
@@ -98,15 +98,23 @@ class DeskScene7DoF:
             surface=gs.surfaces.Metal(),
         )
 
-        # 目标区：笔筒
+        # 目标区：笔筒(Mesh) + 托盘/书堆(Box 垫板)
         for zone in TARGET_ZONES:
             p = list(zone.base_position)
             p[0] += random.uniform(-zone.random_range, zone.random_range)
             p[1] += random.uniform(-zone.random_range, zone.random_range)
-            self._scene.add_entity(
-                gs.morphs.Mesh(file=zone.mesh_path, pos=p, fixed=True),
-                surface=gs.surfaces.Rough(color=(0.2, 0.6, 0.3, 1.0)),
-            )
+            if zone.zone_type == "box":
+                # 垫板: 半厚抬升到桌面顶面
+                p[2] += zone.size[2] / 2
+                self._scene.add_entity(
+                    gs.morphs.Box(pos=p, size=zone.size, fixed=True),
+                    surface=gs.surfaces.Rough(color=zone.color),
+                )
+            else:
+                self._scene.add_entity(
+                    gs.morphs.Mesh(file=zone.mesh_path, pos=p, scale=zone.scale, fixed=True),
+                    surface=gs.surfaces.Rough(color=(0.2, 0.6, 0.3, 1.0)),
+                )
 
         # 物体池
         HIDE = (0.0, -5.0, -1.0)
@@ -178,6 +186,14 @@ class DeskScene7DoF:
         orig._robot = self._robot
         result = orig.reset()
         self.spawned_objects = orig.spawned_objects
+
+        # 重置机器人到 HOME 位姿 (轨迹起点假设 = HOME_QPOS)
+        home = np.array([0, -0.3, 0, -2.2, 0, 2.0, 0.79, 0.04, 0.04], dtype=np.float32)
+        try:
+            self._robot.set_qpos(home)
+            self._robot.zero_all_dofs_velocity()
+        except Exception:
+            pass
         return result
 
     # ================================================================
@@ -250,5 +266,11 @@ class DeskScene7DoF:
             pos = pos.cpu().numpy()
         return float(pos[0] + self.config.rail_length / 2)
 
-    def step_physics(self) -> None:
-        self._scene.step()
+    def step_physics(self, n: int = 1) -> None:
+        """推进物理 n 步 (默认 1 步).
+
+        每步 dt=0.01s。执行 IK 轨迹时建议 n=5 (每帧 0.05s 物理时间),
+        否则 PD 控制器来不及收敛, 机械臂追不上轨迹。
+        """
+        for _ in range(n):
+            self._scene.step()
