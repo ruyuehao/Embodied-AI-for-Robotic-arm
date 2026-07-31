@@ -1,0 +1,12 @@
+<mujoco model="nintendo_3ds">
+  <compiler meshdir="/persistent/mujoco_scanned_objects/models/Paper_Mario_Sticker_Star_Nintendo_3DS_Game" autolimits="true"/>
+  <worldbody>
+    <body name="nintendo_3ds">
+      <geom type="mesh" mesh="nintendo_3ds_mesh" rgba="0.8 0.8 0.8 1"/>
+      <freejoint/>
+    </body>
+  </worldbody>
+  <asset>
+    <mesh name="nintendo_3ds_mesh" file="model.obj" scale="1.5 1.5 1.5"/>
+  </asset>
+</mujoco>

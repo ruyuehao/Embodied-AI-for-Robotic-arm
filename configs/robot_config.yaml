@@ -1,0 +1,22 @@
+# Genesis 仿真环境中的机器人配置
+# 定义机械臂模型、自由度、关节限制等参数
+
+robot:
+  name: "franka_emika_panda"        # 机器人型号
+  dof: 6                            # 自由度（匹配 SmolVLA base checkpoint）
+  control_mode: "position"          # 控制模式: position / velocity / torque
+
+  # 关节限制
+  joint_limits:
+    lower: [-2.8973, -1.7628, -2.8973, -3.0718, -2.8973, -0.0175]
+    upper: [ 2.8973,  1.7628,  2.8973, -0.0698,  2.8973,  3.7525]
+
+  # 末端执行器
+  gripper:
+    type: "parallel_jaw"
+    max_width: 0.08                  # 最大开合宽度 (m)
+
+# Genesis 仿真参数
+simulation:
+  dt: 0.002                         # 物理步长 (s) — 对应 500Hz
+  gravity: [0.0, 0.0, -9.81]        # 重力加速度

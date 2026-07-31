@@ -1,0 +1,27 @@
+# 事件系统配置：触发器阈值、队列参数
+
+event_bus:
+  max_queue_size: 256               # 事件队列最大容量
+
+# 物理触发器阈值
+triggers:
+  # 碰撞检测
+  collision:
+    enabled: true
+    force_threshold: 5.0            # 接触力阈值 (N)
+
+  # 力矩过载检测
+  torque:
+    enabled: true
+    overload_threshold: 0.8         # 相对于关节最大力矩的比例
+
+  # 物体位姿变化检测
+  pose_change:
+    enabled: true
+    translation_threshold: 0.01     # 位移阈值 (m)
+    rotation_threshold: 0.05        # 旋转阈值 (rad)
+
+  # 自动视觉快照触发
+  visual_snapshot:
+    max_consecutive_failures: 3     # 连续异常次数触发自动快照
+    min_interval: 2.0               # 两次快照最小间隔 (s)

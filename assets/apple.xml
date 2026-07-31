@@ -1,0 +1,12 @@
+<mujoco model="apple">
+  <compiler meshdir="/persistent" autolimits="true"/>
+  <worldbody>
+    <body name="apple">
+      <geom type="mesh" mesh="apple_mesh" rgba="0.8 0.8 0.8 1"/>
+      <freejoint/>
+    </body>
+  </worldbody>
+  <asset>
+    <mesh name="apple_mesh" file="apple.glb" scale="1.0 1.0 1.0"/>
+  </asset>
+</mujoco>
