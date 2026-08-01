@@ -45,6 +45,7 @@ class SpawnedObject:
     target_zone: str
     position: np.ndarray
     color: tuple
+    local_aabb_half: np.ndarray = None   # 局部坐标系 OBB 半轴 (3,), 用于 OBB 抓取规划
 
 
 class DeskScene:
@@ -151,8 +152,12 @@ class DeskScene:
         cfg = self.config
 
         table_top = cfg.table_position[2] + cfg.table_size[2] / 2
-        num = random.randint(cfg.num_objects[0], min(cfg.num_objects[1], len(self._pool)))
-        idxs = random.sample(range(len(self._pool)), num)
+        # 白名单过滤: 只从指定物体集合里选 (None = 全部)
+        pool_idx_all = list(range(len(self._pool)))
+        if getattr(cfg, "object_whitelist", None):
+            pool_idx_all = [i for i in pool_idx_all if self._pool[i][0].name in cfg.object_whitelist]
+        num = random.randint(cfg.num_objects[0], min(cfg.num_objects[1], len(pool_idx_all)))
+        idxs = random.sample(pool_idx_all, num)
 
         # 大物体优先排序：MJCF 实体通常比圆柱/方块大
         HIDE = torch.tensor([0.0, -5.0, -1.0], dtype=torch.float32, device=gs.device)
@@ -168,8 +173,19 @@ class DeskScene:
         spawned: list[SpawnedObject] = []
 
         for pool_idx, obj, e in selected:
+            # 先归位 identity 测局部 AABB (OBB 半轴), 供抓取规划用
+            _idq = torch.tensor([1.0, 0.0, 0.0, 0.0], dtype=torch.float32, device=gs.device)
+            e.set_quat(_idq.unsqueeze(0))
+            _lo, _hi = e.get_AABB()
+            local_half = ((_hi - _lo) / 2.0).cpu().numpy().squeeze()
+
             # 旋转
-            if obj.can_tip_over:
+            if obj.lying:
+                # 横躺沿 x 轴 (绕 y 转 90°): 笔轴向 x, 夹爪沿 y 开合夹住直径
+                # rz 小扰动 ±30°, 避免轴向偏到 y 方向夹不住
+                rx, ry = 0.0, np.pi / 2.0
+                rz = random.uniform(-np.pi / 6, np.pi / 6)
+            elif obj.can_tip_over:
                 rx = random.uniform(0, cfg.max_rotation_xy) * random.choice([-1, 1])
                 ry = random.uniform(0, cfg.max_rotation_xy) * random.choice([-1, 1])
                 rz = random.uniform(0, 2 * np.pi)
@@ -181,8 +197,8 @@ class DeskScene:
             )
             e.set_quat(quat.unsqueeze(0))
 
-            # 静态足迹半径（不取 AABB，避免物理同步开销）
-            r = self._static_footprint(obj)
+            # 静态足迹半径（不取 AABB，避免物理同步开销）；用实测局部半轴
+            r = self._static_footprint(obj, local_half=local_half)
 
             x, y = self._try_place(placed, r, cfg)
             z = table_top + obj.z_offset + 0.005  # 略高桌面，靠落定下沉
@@ -195,6 +211,7 @@ class DeskScene:
             spawned.append(SpawnedObject(
                 obj=obj, genesis_entity=e, target_zone=obj.target_zone,
                 position=np.array([x, y, z]), color=(1, 1, 1, 1),
+                local_aabb_half=local_half,
             ))
 
         self.spawned_objects = spawned
@@ -243,13 +260,24 @@ class DeskScene:
                 return x, y
         return random.uniform(*cfg.spawn_range_x), random.uniform(*cfg.spawn_range_y)
 
-    def _static_footprint(self, obj: DeskObject) -> float:
-        """基于物体类型的保守足迹半径（不调 get_AABB，避免物理同步）。"""
+    def _static_footprint(self, obj: DeskObject, local_half=None) -> float:
+        """基于物体类型的旋转后 xy 投影包围半径（不调 get_AABB，避免物理同步）。
+
+        必须覆盖"旋转后的实际 xy 占据"，否则横躺笔/大 MJCF 会与邻居重叠:
+        - cylinder lying: 绕 y 90° 后沿 x 占半长 height/2 → 取 max(radius, height/2)
+        - box: 绕 z 旋转 xy 投影不变 → max(w, d)/2
+        - mjcf: 用 reset 实测局部半轴 → 平放 xy 对角线/2, 保守取 max(对角, 厚半轴)
+        """
         if obj.obj_type == "cylinder":
+            if obj.lying:
+                return max(obj.size[0], obj.size[2] / 2) + 0.005
             return obj.size[0] + 0.005          # radius + padding
         elif obj.obj_type == "box":
             return max(obj.size[0], obj.size[1]) / 2 + 0.005
-        else:  # mjcf — 保守 6cm（covers 书、剪刀、DVD 等扫描物体）
+        else:  # mjcf — 用实测局部半轴 (覆盖书/剪刀/DVD 不同尺寸, 不再固定 0.06)
+            if local_half is not None:
+                h = np.asarray(local_half, dtype=np.float64)
+                return float(max(np.hypot(h[0], h[1]), h[2])) + 0.005
             return 0.06
 
     def _self_check(self, table_top: float, eps: float = 0.005) -> None:

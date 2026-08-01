@@ -29,6 +29,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scenes.desk_scene_7dof import DeskScene7DoF, SceneConfig7DoF
 from scenes.objects import TARGET_ZONES, OBJECT_CATALOG
+from scenes.rail_planner import RailPlanner
 
 # ---- Franka 常量 ----
 HOME_QPOS = np.array(
@@ -42,6 +43,45 @@ FINGER_CLOSED = 0.0    # 官方 franka_cube: 闭合到 0
 # 仅用于计算抓取点, IK 本身不传 local_point (官方做法: hand 原点对准目标)
 FINGER_TIP_OFFSET = 0.0584
 
+
+def _quat_multiply(q1, q2):
+    """wxyz 四元数乘法: q1 后再 q2 的旋转叠加 (world-frame 左乘)."""
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1*w2 - x1*x2 - y1*y2 - z1*z2,
+        w1*x2 + x1*w2 + y1*z2 - z1*y2,
+        w1*y2 - x1*z2 + y1*w2 + z1*x2,
+        w1*z2 + x1*y2 - y1*x2 + z1*w2,
+    ], dtype=np.float32)
+
+
+def _numpy_quat(t):
+    if hasattr(t, "cpu"):
+        t = t.cpu()
+    return np.asarray(t)
+
+
+def _grasp_quat_for(entity):
+    """OBB 夹持姿态: 垂直向下 + 绕 z 旋转使夹爪 y 开合对齐物体厚度方向.
+
+    细长/扁平物体必须沿 OBB 厚度方向夹持 (AABB 无朝向信息, 只用于重叠检测).
+    垂直抓取只能绕 z 旋转, 因此取"最短半轴中水平分量最大"的轴作为夹持方向.
+    """
+    import genesis as gs
+    q = np.squeeze(_numpy_quat(entity.get_quat()))              # wxyz
+    R = gs.utils.geom.quat_to_R(q)                              # 3x3, 列 = 局部轴世界方向
+    half = np.asarray(entity.local_aabb_half, dtype=np.float64)  # (3,)
+    axes_world = np.asarray(R, dtype=np.float64)                # 列向量
+    order = np.argsort(half)                                    # 最短半轴在前
+    # 在最短的两个轴里选水平投影最大者 (垂直夹持只能夹水平方向)
+    cand = order[:2]
+    best = max(cand, key=lambda i: np.hypot(axes_world[0, i], axes_world[1, i]))
+    t = axes_world[:, best]                                     # 夹持方向 (世界, 水平)
+    theta = np.arctan2(t[1], t[0]) - np.pi / 2.0                # 把 y 开合转到 t
+    qz = np.array([np.cos(theta/2), 0.0, 0.0, np.sin(theta/2)], dtype=np.float32)
+    return _quat_multiply(qz, GRASP_QUAT)
+
 # 轨迹时长分配 (dt=0.01s/帧, 每帧 5 物理步)
 SETTLE = 10
 APPROACH = 40
@@ -52,7 +92,7 @@ MOVE = 50
 PLACE_DOWN = 25
 RELEASE = 10
 
-LIFT_Z = 0.30        # 抬起后高度
+LIFT_Z = 0.35        # 抬起后高度 (原0.30+5cm)
 PLACE_ABOVE = 0.08   # 目标区上方放置余量
 
 # 方案 C 验证阈值
@@ -72,25 +112,25 @@ TASK_FAMILIES = {
         "objects": {"stabilo color pen", "red scissors"},
         "zone": "pen_holder",
         "task_tpl": "将{cn}移动到笔筒",
-        "place_z_offset": 0.06,     # 笔筒 scale=0.5, 口高≈6cm
+        "place_z_offset": 0.0,     # mesh 笔筒: _get_zone_place_pos 已加口上方 2cm, 直接插入
     },
     "T2": {
         "objects": {"red apple", "Starbucks coffee cup", "gum box"},
         "zone": "tray",
         "task_tpl": "将{cn}移动到托盘",
-        "place_z_offset": 0.08,     # 托盘上方
+        "place_z_offset": 0.02,     # 托盘垫板上方 2cm 放下
     },
     "T3": {
         "objects": {"nutrition book", "Nintendo 3DS game case", "House of Cards DVD case"},
         "zone": "book_zone",
         "task_tpl": "将{cn}移动到书堆",
-        "place_z_offset": 0.08,     # 书堆区上方
+        "place_z_offset": 0.02,     # 书堆垫板上方 2cm 放下
     },
     "T4": {
         "objects": set(o.name for o in OBJECT_CATALOG),
         "zone": "desk_zone",        # 特殊: 桌面随机目标点
         "task_tpl": "将{cn}移动到桌面区域",
-        "place_z_offset": 0.05,
+        "place_z_offset": 0.02,     # 桌面放下
     },
 }
 
@@ -115,12 +155,28 @@ def _lerp(a, b, n):
     return [a + (b - a) * (i + 1) / max(n, 1) for i in range(n)]
 
 
-def _get_zone_place_pos(zone_name: str, cfg) -> tuple[float, float, float]:
-    """返回目标放置位置 (x, y, z)。desk_zone 用桌面随机点。"""
+def _get_zone_place_pos(zone_name: str, cfg, scene=None) -> tuple[float, float, float]:
+    """返回目标放置位置 (x, y, z)。
+
+    优先读取 scene 里目标区域随机化后的实际位置 (不硬编码, 与场景一致);
+    desk_zone 用桌面随机点。
+    """
     if zone_name == "desk_zone":
         x = random.uniform(*cfg.spawn_range_x)
         y = random.uniform(*cfg.spawn_range_y)
         return x, y, cfg.table_position[2] + cfg.table_size[2] / 2
+    if scene is not None and zone_name in getattr(scene, "_zone_positions", {}):
+        zp = scene._zone_positions[zone_name]
+        mouth = scene._zone_mouth.get(zone_name)
+        if mouth is not None and zone_name in getattr(scene, "_zone_entities", {}):
+            # mesh 目标 (笔筒): 实体位置 = OBB 中心, 实测口面 z = OBB 顶面
+            # +16cm 松开 (指尖离口面 ~10cm, 物体充分落入)
+            import genesis as gs  # noqa: F401  (保持 import 风格一致)
+            ze = scene._zone_entities[zone_name]
+            epos = _numpy(ze.get_pos()).squeeze()
+            return float(epos[0]), float(epos[1]), float(mouth) + 0.16
+        # box 目标 (垫板): 顶面
+        return float(zp[0]), float(zp[1]), float(mouth if mouth else zp[2])
     zone = next(z for z in TARGET_ZONES if z.name == zone_name)
     x = zone.base_position[0] + random.uniform(-zone.random_range, zone.random_range)
     y = zone.base_position[1] + random.uniform(-zone.random_range, zone.random_range)
@@ -196,6 +252,15 @@ def main():
     # ---- scene ----
     cfg = SceneConfig7DoF()
     cfg.num_objects = (args.n_obj_min, args.n_obj_max)
+    # 按任务族限制场景物体: T1 只 spawn 笔/剪刀, 避免无关物体干扰
+    if args.task_family in TASK_FAMILIES:
+        fam = TASK_FAMILIES[args.task_family]
+        if fam["zone"] != "desk_zone":  # T4 泛化用全部物体
+            cfg.object_whitelist = set(fam["objects"])
+        else:
+            cfg.object_whitelist = None
+    else:  # all: 混合任务, 白名单 = 所有任务族的物体并集 (即全部)
+        cfg.object_whitelist = None
     scene = DeskScene7DoF(cfg)
     scene.build()
 
@@ -312,15 +377,30 @@ def main():
             s.position = np.squeeze(pos)
         return True
 
-    def _grasp_point(s, ox, oy):
-        """按物体几何返回抓取点 hand 目标 z."""
-        aabb = s.genesis_entity.get_AABB()
-        hi = _numpy(aabb[1]).squeeze()
-        top_z = float(hi[2])
-        if s.obj.name in FLAT_NAMES:
-            # 竖立扁平物: hand 原点降到书上部内侧, 指尖夹窄边
-            return top_z - 0.04
-        return top_z + GRASP_TOP_OFFSET
+    def _grasp_point(s):
+        """OBB 抓取规划: 返回 (抓取点 hand 目标 xyz, 夹持姿态 quat).
+
+        - xy: OBB 中心 = entity.get_pos() (实体原点, 旋转后仍准确)
+        - z: 指尖降到 OBB 顶面 (pos_z + |R[2]·half|) 下方 grasp_depth, 包住物体上部
+        - quat: 垂直向下 + 绕 z 旋转对齐 OBB 厚度方向 (细长/扁平物必须沿厚度夹持)
+        """
+        import genesis as gs
+        e = s.genesis_entity
+        pos = _numpy(e.get_pos()).squeeze()
+        q_e = np.squeeze(_numpy_quat(e.get_quat()))
+        R_e = gs.utils.geom.quat_to_R(q_e)
+        half_e = np.asarray(e.local_aabb_half, dtype=np.float64)
+        proj_z = float(np.abs(np.dot(R_e[2], half_e)))   # OBB 沿世界 z 的半高
+        cx = float(pos[0])
+        cy = float(pos[1])
+        top_z = float(pos[2]) + proj_z                   # OBB 顶面世界 z
+        height = 2.0 * proj_z                            # 世界高度
+        # 夹持深度: 物体高度的 20%, 限制 1~3cm (手指包住物体上部这一段)
+        grasp_depth = min(0.03, max(0.01, height * 0.20))
+        # 指尖 = 顶面下方 grasp_depth; hand 原点 = 指尖 + 手指长度
+        cz = top_z - grasp_depth + FINGER_TIP_OFFSET
+        q_grasp = _grasp_quat_for(e)
+        return (cx, cy, cz), q_grasp
 
     def _segment_hits_aabb(p1, p2, lo, hi, margin=0.03):
         """线段 p1→p2 是否穿过膨胀后的 AABB [lo-margin, hi+margin] (slab method)."""
@@ -388,33 +468,31 @@ def main():
                 print(f"[gen] ep {ep}: {family} 扁平物竖立失败(倒下), skip")
                 continue
 
-        # 物体位置
+        # 物体位置 (AABB 中心 = 真实几何中心, 用于 xy 抓取)
         pos = target_obj.position
         pos = _numpy(pos).squeeze()
-        ox, oy, oz = float(pos[0]), float(pos[1]), float(pos[2])
+        oz = float(pos[2])  # 仅用 z 作抬升基准
 
-        # 目标位置
-        tx, ty, tz_base = _get_zone_place_pos(fam["zone"], cfg)
+        # 目标位置 (读取 scene 实际位置, 跟随域随机化)
+        tx, ty, tz_base = _get_zone_place_pos(fam["zone"], cfg, scene=scene)
         tz = tz_base + fam["place_z_offset"]
-
-        # 导轨: 对准物体 x
-        rail_center = ox
-        scene.move_rail(rail_center)
-
-        # 指令
-        cn = OBJ_CN.get(target_obj.obj.name, target_obj.obj.name)
-        task_text = fam["task_tpl"].format(cn=cn)
 
         # ---- 方案 A: 笛卡尔空间轨迹 ----
         q_home = HOME_QPOS[:7].copy()
         home_ee = _fk_ee(HOME_QPOS)
 
-        grasp_z = _grasp_point(target_obj, ox, oy)
-        grasp_pos = [ox, oy, grasp_z]
-        above_pos = [ox, oy, grasp_z + 0.15]
-        lift_pos = [ox, oy, LIFT_Z]
+        # 抓取点: OBB 规划 (AABB 中心 xy + 顶面下深度 z + 厚度方向对齐姿态)
+        (gx, gy, gz), grasp_quat = _grasp_point(target_obj)
+        grasp_pos = [gx, gy, gz]
+        above_pos = [gx, gy, gz + 0.15]
+        lift_pos = [gx, gy, LIFT_Z]
         above_tgt = [tx, ty, tz + PLACE_ABOVE]
         place_pos = [tx, ty, tz]
+
+        # ---- 独立滑轨 (RailPlanner): 不进入 IK. 段A 对准抓取点, 段B 对准放置点 ----
+        rail = RailPlanner(scene)
+        rail_grasp_x = rail.move_to_grasp(gx)      # 段A: base 对准物体 (立即移动, IK 在其后解算)
+        rail_place_x = rail.world_to_travel(tx)    # 段B: 只算行程, 执行到段间才移动
 
         # 碰撞检测: home→above 是否碰其他物体 → 决定 approach 方式
         obstacles = _path_obstacles(movable, target_obj)
@@ -426,79 +504,144 @@ def main():
         # settle
         for _ in range(SETTLE):
             traj_full.append(_full_target(q_home, FINGER_OPEN))
-            traj_rail.append(rail_center)
+            traj_rail.append(rail_grasp_x)
 
         if need_detour:
             # 绕行: 先升到安全高度 → 水平移到上方 → 再降到 above (避免扫倒物体)
             SAFE_Z = max(grasp_z, LIFT_Z) + 0.25
             up_pos = [home_ee[0], home_ee[1], SAFE_Z]
-            over_pos = [ox, oy, SAFE_Z]
+            over_pos = [gx, gy, SAFE_Z]
             print(f"  [绕行] {detour_reason}, 走安全路径 (z={SAFE_Z:.2f})")
-            for a in _cartesian_traj(home_ee, up_pos, APPROACH // 2, GRASP_QUAT, q_home):
+            for a in _cartesian_traj(home_ee, up_pos, APPROACH // 2, grasp_quat, q_home):
                 traj_full.append(_full_target(a, FINGER_OPEN))
-                traj_rail.append(rail_center)
+                traj_rail.append(rail_grasp_x)
             q_up = traj_full[-1][:7]
-            for a in _cartesian_traj(up_pos, over_pos, APPROACH, GRASP_QUAT, q_up):
+            for a in _cartesian_traj(up_pos, over_pos, APPROACH, grasp_quat, q_up):
                 traj_full.append(_full_target(a, FINGER_OPEN))
-                traj_rail.append(rail_center)
+                traj_rail.append(rail_grasp_x)
             q_over = traj_full[-1][:7]
-            for a in _cartesian_traj(over_pos, above_pos, APPROACH // 2, GRASP_QUAT, q_over):
+            for a in _cartesian_traj(over_pos, above_pos, APPROACH // 2, grasp_quat, q_over):
                 traj_full.append(_full_target(a, FINGER_OPEN))
-                traj_rail.append(rail_center)
+                traj_rail.append(rail_grasp_x)
         else:
             # 直线: 无碰撞, 高效路径
-            for a in _cartesian_traj(home_ee, above_pos, APPROACH, GRASP_QUAT, q_home):
+            for a in _cartesian_traj(home_ee, above_pos, APPROACH, grasp_quat, q_home):
                 traj_full.append(_full_target(a, FINGER_OPEN))
-                traj_rail.append(rail_center)
+                traj_rail.append(rail_grasp_x)
 
         # descend
         q_above = traj_full[-1][:7]
-        for a in _cartesian_traj(above_pos, grasp_pos, DESCEND, GRASP_QUAT, q_above):
+        for a in _cartesian_traj(above_pos, grasp_pos, DESCEND, grasp_quat, q_above):
             traj_full.append(_full_target(a, FINGER_OPEN))
-            traj_rail.append(rail_center)
+            traj_rail.append(rail_grasp_x)
 
         # grasp
         q_grasp = traj_full[-1][:7]
         for a in _lerp(q_grasp, q_grasp, GRASP_HOLD):
             traj_full.append(_full_target(a, FINGER_CLOSED))
-            traj_rail.append(rail_center)
+            traj_rail.append(rail_grasp_x)
 
         # lift
         q_g = traj_full[-1][:7]
-        for a in _cartesian_traj(grasp_pos, lift_pos, LIFT, GRASP_QUAT, q_g):
+        for a in _cartesian_traj(grasp_pos, lift_pos, LIFT, grasp_quat, q_g):
             traj_full.append(_full_target(a, FINGER_CLOSED))
-            traj_rail.append(rail_center)
+            traj_rail.append(rail_grasp_x)
 
-        # move
-        q_l = traj_full[-1][:7]
-        for a in _cartesian_traj(lift_pos, above_tgt, MOVE, GRASP_QUAT, q_l):
+        # ===== step2: 在空中旋转笔 (过渡点) — 安全高度 lift_pos 处, 不碰任何物体 =====
+        if fam["zone"] == "pen_holder":
+            def _slerp(q1, q2, t):
+                q1 = q1 / np.linalg.norm(q1); q2 = q2 / np.linalg.norm(q2)
+                d = np.clip(np.dot(q1, q2), -1.0, 1.0)
+                if d < 0:
+                    q2 = -q2; d = -d
+                if d > 0.9995:
+                    v = q1 + t * (q2 - q1)
+                    return v / np.linalg.norm(v)
+                th = np.arccos(d)
+                return (np.sin((1-t)*th) * q1 + np.sin(t*th) * q2) / np.sin(th)
+
+            q_tilt = np.array([np.cos(np.pi/12), 0.0, np.sin(np.pi/12), 0.0], dtype=np.float32)
+            place_quat = _quat_multiply(grasp_quat, q_tilt)   # 笔倾斜 30°
+            ROTATE = 12
+            q_rot = traj_full[-1][:7]
+            for i in range(1, ROTATE + 1):
+                qq = _slerp(grasp_quat, place_quat, i / ROTATE)
+                a = _ik(lift_pos, qq, init_qpos=q_rot)   # 位置保持 lift_pos (空中)
+                traj_full.append(_full_target(a, FINGER_CLOSED))
+                traj_rail.append(rail_grasp_x)
+                q_rot = a
+            place_q = place_quat
+        else:
+            place_q = grasp_quat
+
+        # ---- rail 切换段: 物体已提到安全高度, base 沿滑轨从抓取位平移到放置位前方 ----
+        RAIL_STEPS = 40
+        q_hold = traj_full[-1][:7]
+        for _k in range(1, RAIL_STEPS + 1):
+            _r = rail_grasp_x + (rail_place_x - rail_grasp_x) * _k / RAIL_STEPS
+            traj_full.append(_full_target(q_hold, FINGER_CLOSED))
+            traj_rail.append(_r)
+        rail.move_to_place(tx)   # 段B IK 生成前: base 平移到放置位前方 (段B 关节角按此解算)
+
+        # ===== step3: 接近目标区口 (过渡点) — 从空中旋转点平移到口面上方 =====
+        APPROACH_POS = [tx, ty, tz + PLACE_ABOVE + 0.07]   # place_pos 上方 15cm = 口面上方 31cm (接近口过渡点)
+        q_m = traj_full[-1][:7]
+        for a in _cartesian_traj(lift_pos, APPROACH_POS, MOVE, place_q, q_m):
             traj_full.append(_full_target(a, FINGER_CLOSED))
-            traj_rail.append(rail_center)
+            traj_rail.append(rail_place_x)
 
-        # place
-        q_a = traj_full[-1][:7]
-        for a in _cartesian_traj(above_tgt, place_pos, PLACE_DOWN, GRASP_QUAT, q_a):
-            traj_full.append(_full_target(a, FINGER_OPEN))
-            traj_rail.append(rail_center)
+        # ===== step4: 下插合适放置, 松开 — 夹着下插到 place_pos, 再张开 =====
+        at_arr = np.array(APPROACH_POS, dtype=np.float64)
+        pt_arr = np.array(place_pos, dtype=np.float64)
+        mid1 = at_arr + (pt_arr - at_arr) * 0.45
+        mid2 = at_arr + (pt_arr - at_arr) * 0.75
+        n1 = PLACE_DOWN // 3; n2 = PLACE_DOWN // 3; n3 = PLACE_DOWN - n1 - n2
+        seg_start = at_arr
+        for seg_end, seg_len in [(mid1, n1), (mid2, n2), (pt_arr, n3)]:
+            q_a = traj_full[-1][:7]
+            for a in _cartesian_traj(seg_start, seg_end, seg_len, place_q, q_a):
+                traj_full.append(_full_target(a, FINGER_CLOSED))   # 夹着下插
+                traj_rail.append(rail_place_x)
+            seg_start = seg_end
 
-        # release
+        # release (松开)
         q_p = traj_full[-1][:7]
         for a in _lerp(q_p, q_p, RELEASE):
             traj_full.append(_full_target(a, FINGER_OPEN))
-            traj_rail.append(rail_center)
+            traj_rail.append(rail_place_x)
 
         # ---- 执行 & 缓存 (方案 C) ----
         frames_buf = []
         prev_full = HOME_QPOS.copy()
-        prev_rail = rail_center
+        prev_rail = rail_grasp_x
 
-        for t_full, t_rail in zip(traj_full, traj_rail):
+        # 手指控制方案: 前段(settle/approach/descend)位置张开0.04;
+        # grasp开始 → place结束前: 力控制夹紧(-20); place/release: 位置张开
+        n_settle = SETTLE
+        n_approach = SETTLE + APPROACH
+        if need_detour:
+            n_approach += APPROACH  # 绕行多一段
+        n_descend = n_approach + DESCEND
+        n_grasp_end = n_descend + GRASP_HOLD
+        n_lift_end = n_grasp_end + LIFT
+        # 帧序: lift → rotate(仅笔筒) → rail切换 → move(接近口) → place → release
+        n_rotate_end = n_lift_end + (ROTATE if fam["zone"] == "pen_holder" else 0)
+        n_place_end = n_rotate_end + RAIL_STEPS + MOVE + PLACE_DOWN
+
+        for i, (t_full, t_rail) in enumerate(zip(traj_full, traj_rail)):
             state = _state()
             act = _action(prev_full, t_full, prev_rail, t_rail)
             img_top = scene.get_image("top")
             img_side = scene.get_image("side")
 
-            scene.send_joint_target(t_full)
+            # 手臂: 始终位置控制
+            scene.send_arm_target(t_full[:7])
+            # 手指: 分段控制 — descend后→place结束前夹紧 (含空中旋转/rail切换/下插), release 张开
+            if n_descend <= i < n_place_end:
+                scene.set_finger_force(-20.0)   # 夹紧并保持
+            else:
+                scene.set_finger_force(0.0)     # 释放力
+                scene.send_finger_pos(FINGER_OPEN)  # 位置张开
             scene.move_rail(t_rail)
             scene.step_physics(n=5)
 
@@ -518,7 +661,7 @@ def main():
             fpos = _numpy(target_obj.genesis_entity.get_pos()).squeeze()
             obj_xyz_final = (float(fpos[0]), float(fpos[1]), float(fpos[2]))
         except Exception:
-            obj_xyz_final = (ox, oy, oz)
+            obj_xyz_final = (gx, gy, oz)
 
         # 方案 C 验证
         grasp_ok = obj_xyz_final[2] - oz > LIFT_CHECK_DELTA

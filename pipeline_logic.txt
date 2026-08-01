@@ -1,0 +1,300 @@
+================================================================================
+杂乱桌面整理 — 专家轨迹生成 / 质量检查 完整逻辑
+================================================================================
+适用范围: tests/quality_check_T1~T4.ipynb 与 scripts/gen_expert_data.py 共用同一套逻辑
+硬件: 7-DOF Franka (7 臂 + 2 指) + 1-DOF 滑轨(线性导轨)
+任务族:
+  T1 文具收纳: 将{笔/剪刀}移动到笔筒 (mesh 竖筒, 需倾斜 30° 放入)
+  T2 杂物收纳: 将{苹果/杯/口香糖盒}移动到托盘 (box 垫板, 横躺放下)
+  T3 书籍归位: 将{书/DVD/3DS}移动到书堆 (box 垫板, 横躺放下)
+  T4 泛化整理: 将{任意物体}移动到桌面随机点
+
+================================================================================
+0. 总流程 (一集 episode)
+================================================================================
+build()                构建场景: 桌/导轨/目标区/机械臂/相机/物体池
+  └ reset()            域随机化: 目标区扰动 + 物体摆桌落定 + 机械臂回 HOME
+        └ 目标选择      从 spawned 里按任务族挑一个物体 target
+        └ 抓取规划      OBB: 物体中心 + 顶面 + 厚度方向姿态 → (grasp_pos, grasp_quat)
+        └ 滑轨对准      RailPlanner.move_to_grasp(gx)  → base 移到抓取点前方 0.45m
+        └ 生成段A 轨迹   settle→approach→descend→grasp→lift→move (IK 世界系解算)
+        └ 滑轨对准      RailPlanner.move_to_place(tx)  → base 移到放置点前方 0.45m
+        └ 生成段B 轨迹   rotate(仅T1)→place(中间关键帧)→release
+        └ 执行段A       逐帧: send_arm_target + 手指力分段 + rail 对齐 + step_physics
+        └ rail 平滑段   40 帧: 关节保持, rail 线性插值 gx→tx, 物体跟随平移
+        └ 执行段B       逐帧执行放置
+        └ 成功判定      物体抬升 > 阈值 且 落在目标区半径内
+
+================================================================================
+1. 场景构建 (scenes/desk_scene_7dof.py)
+================================================================================
+SceneConfig7DoF:
+  table_size      = (0.9, 0.6, 0.05)        桌: x 长 0.9m, y 宽 0.6m, 厚 0.05m
+  table_position  = (0.0, 0.0, 0.0)         桌中心在原点 (与滑轨对齐)
+  rail_length     = 1.0                      滑轨行程 0~1.0m
+  rail_position   = (0.0, -0.5, 0.0)         滑轨在桌后方 y=-0.5
+  spawn_range_x   = (-0.20, 0.20)            物体只 spawn 在桌面中央区 (避开目标区)
+  spawn_range_y   = (-0.05, 0.05)            可达性约束: base y=-0.5, 物体 y 差≤0.55
+  cam_top_pos     = (0.0, -0.15, 2.0)        顶部相机: 俯拍导轨+机械臂
+  cam_side_pos    = (0.0, 1.7, 1.0)          侧面相机: 完整侧拍机械臂
+  cam_fov         = 55.0, cam_resolution = (640, 480)
+  sim_dt          = 0.01 (s/步), 每帧执行 n=5 步 → 0.05s/帧 → 20fps
+
+build() 流程:
+  gs.init(backend=gs.gpu, precision="32")
+  1) Plane()                                  地面
+  2) Box(table) fixed + Rough 棕色             桌面
+  3) Box(rail) fixed + Metal                   导轨 (视觉, base 平移由 set_pos 实现)
+  4) 目标区 TARGET_ZONES (见 §2)
+  5) 物体池 OBJECT_CATALOG (见 §3): 每种物体一个实体, 初始藏在 HIDE=(0,-5,-1)
+  6) 机械臂 panda.xml (franka_hand 链接) + 相机 ×2
+  7) 设置 DOF 控制器: KP=[4500,...,100,100], KV=[450,...,10,10], force_range
+
+================================================================================
+2. 目标区 (scenes/objects.py TARGET_ZONES)
+================================================================================
+pen_holder   zone_type="mesh", mesh=penbox.glb, base=[0.30,0.20,0.025],
+             random_range=0.03, scale=0.02     → 笔筒 (绿色, 缩小到现实尺寸)
+tray         zone_type="box",  base=[0.30,-0.16,0], random_range=0.04,
+             size=(0.28,0.20,0.015)            → 托盘垫板
+book_zone    zone_type="box",  base=[-0.30,0.16,0], random_range=0.05,
+             size=(0.30,0.24,0.015)            → 书堆垫板
+
+build() 时每个 zone:
+  p = base_position + uniform(-random_range, +random_range)  (x, y 随机扰动)
+  box 类型: 半厚抬升 p[2] += size[2]/2, 记录 _zone_mouth[name] = p[2]+size[2]/2 (垫板顶面)
+  mesh 类型: _zone_entities[name] = 实体, _zone_mouth[name] = None (待 build 后实测)
+
+scene.build() 完成后 (desk_scene_7dof.py L173-179):
+  for name, e in _zone_entities.items():
+      lo, hi = e.get_AABB()
+      _zone_mouth[name]    = hi[2]            # 实测 AABB 顶面 z = 笔筒口面 (OBB 顶面)
+      _zone_local_half[name] = (hi-lo)/2      # AABB 尺寸/2 = OBB 半轴 (fixed mesh quat=identity)
+
+关键: 笔筒是 fixed mesh (只扰动位置不旋转), AABB 顶面 == OBB 顶面 == 口面。
+      放置逻辑直接读 _zone_mouth, 不手动投影。
+
+================================================================================
+3. 物体目录 (scenes/objects.py OBJECT_CATALOG) — 10 种
+================================================================================
+mjcf (.xml → .obj mesh, 可 set_pos):
+  red scissors, gum box, nutrition book(scale=0.5), Nintendo 3DS, DVD case
+cylinder (细圆柱近似 .glb):
+  stabilo color pen ×3 (蓝/红/绿, r=0.01 h=0.10, lying=True), red apple, Starbucks cup
+
+字段: name / target_zone / obj_type / path / size / color / z_offset /
+      can_tip_over / lying / scale
+
+reset() 时从目录抽 num_objects(6~10) 个放进 spawn_range 内:
+  1) 拒绝采样防重叠: 用 AABB (get_AABB) 两两不相交 (gap=0.01)
+  2) 平放到桌面顶面 (z = table_top + 微扰), 圆柱 lying 时轴向转 x (绕 y 90°)
+  3) 域随机化: 随机 z 朝向 (非易倒物也转), 少量 xy 微扰
+  4) 物理落定 settle_steps 步, 物体在重力下稳定
+  5) 机械臂固定回 HOME qpos=[0,-0.3,0,-2.2,0,2.0,0.79,0.04,0.04] + 20 步收敛
+     (机械臂不做域随机化, 每次起点一致)
+
+================================================================================
+4. ★ 如何获得物体状态 (精确)
+================================================================================
+所有几何查询都来自 Genesis 实体 (genesis_entity), 返回 GPU tensor,
+统一转 numpy:  _n(t) = t.cpu().numpy() if hasattr(t, "cpu") else np.array(t)
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 4.1 OBB 中心 (抓取/放置的目标 xy)                                           │
+│                                                                            │
+│     e_pos = entity.get_pos()          # 世界系 (3,) tensor                  │
+│     pos   = _n(e_pos).squeeze()                                           │
+│     gx, gy = pos[0], pos[1]           # ← OBB 中心                          │
+│                                                                            │
+│   OBB 定义在物体局部坐标系, 中心 = 实体原点 = get_pos()。                    │
+│   物体旋转后 AABB 中心会偏离几何中心, 但 OBB 中心 (get_pos) 始终是真实中心。 │
+│   → 抓取点 xy 必须用 OBB 中心, 不能用 AABB 中心 (旧 bug: "xy 夹不到")。      │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 4.2 OBB 姿态 (厚度方向 → 夹持姿态)                                          │
+│                                                                            │
+│     q     = _n(entity.get_quat()).squeeze()     # wxyz 四元数               │
+│     R     = gs.utils.geom.quat_to_R(q)          # 3×3, 列 = 局部轴世界方向  │
+│     half  = np.asarray(entity.local_aabb_half)  # OBB 半轴 (局部系, (3,))   │
+│     order = np.argsort(half)[:2]                # 最短两个半轴              │
+│     best  = max(order, key=水平投影)            # 选水平分量最大的短轴      │
+│     t_dir = R[:, best]                          # 厚度方向 (世界, 水平优先)  │
+│     θ     = atan2(t_dir[1], t_dir[0]) - π/2     # 让夹爪 y 开合对齐 t_dir    │
+│     q_z   = [cos(θ/2), 0, 0, sin(θ/2)]          # 绕世界 z 旋转 θ            │
+│     grasp_quat = quat_mult(q_z, GRASP_QUAT)     # GRASP_QUAT=[0,1,0,0] 垂直  │
+│                                                                            │
+│   vertical-only grasp: 只能绕 z 转, 选"最短半轴中水平分量最大"的轴对齐夹爪。 │
+│   local_aabb_half 是 OBB 半轴 (local AABB half), 与 get_AABB 不同。         │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 4.3 OBB 顶面 / 世界高度 (抓取 z)                                            │
+│                                                                            │
+│     proj_z = |dot(R[2], half)|          # 三个半轴沿世界 z 的投影和 (半高)  │
+│     top_z  = pos[2] + proj_z            # OBB 顶面世界 z                    │
+│     obj_h  = 2 * proj_z                 # 世界高度 (z 方向跨度)             │
+│     grasp_depth = clamp(obj_h*0.20, 0.01, 0.03)   # 夹持深度 1~3cm          │
+│     grasp_z = top_z - grasp_depth + FINGER_TIP_OFFSET                       │
+│                # hand 原点 = 顶面下 depth + 手指长度偏移 (0.0584)            │
+│                # 指尖正好包住物体上部, 夹紧时手指间有物体                     │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 4.4 AABB (轴对齐包围盒) — 只用于碰撞/验证, 不用于抓取                        │
+│                                                                            │
+│     lo, hi = entity.get_AABB()          # (3,) 世界系                       │
+│     lo, hi = _n(lo).squeeze(), _n(hi).squeeze()                            │
+│   用途:                                                                    │
+│    · reset() 拒绝采样防重叠 (两两 AABB 不相交)                              │
+│    · approach 绕行判定 (线段 home→above 是否穿过其他物体 AABB)              │
+│    · checkpoint 验证 (抓取后打印物体 AABB / 位置)                           │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 4.5 目标区 (笔筒) 状态                                                     │
+│                                                                            │
+│     ze   = scene._zone_entities["pen_holder"]   # mesh 实体                 │
+│     epos = _n(ze.get_pos()).squeeze()                                     │
+│     tx, ty = epos[0], epos[1]            # OBB 中心 (实体位置)              │
+│     top_z  = scene._zone_mouth["pen_holder"]   # 实测口面 z (build 时 AABB) │
+│     tz     = top_z + 0.16                # 松开高度: 口面上方 16cm          │
+│     # 指尖离口面 ≈ 16 - 5.84 = 10cm, 物体有充分高度掉入笔筒                 │
+└────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────────────────────────────────────────────────────────────────┐
+│ 4.6 机械臂状态 (训练观测 state)                                            │
+│                                                                            │
+│     js = scene.get_joint_state()                                           │
+│       joint_positions  = _n(robot.get_qpos())[:7]   # 7 臂关节角            │
+│       joint_velocities = _n(robot.get_dofs_velocity())[:7]                 │
+│       rail_position    = scene.get_rail_position()  # 行程 0~1.0            │
+│     state = concat(joint_positions, [rail_position])  # 8D                 │
+│                                                                            │
+│     get_rail_position(): pos = robot.get_pos(); return pos[0] + rail_len/2  │
+│       # robot.get_pos() 是 base 世界 x (set_pos 平移), +0.5 还原成行程      │
+└────────────────────────────────────────────────────────────────────────────┘
+
+torch→numpy 统一写法 (全项目):
+  def _numpy(t):
+      return t.cpu().numpy() if hasattr(t, "cpu") else np.array(t)
+注意: get_AABB()/get_pos()/get_quat()/get_qpos() 返回 GPU tensor, 直接
+      np.array(t) 会报 "can't convert cuda tensor to numpy" → 必须先 .cpu()。
+
+================================================================================
+5. 滑轨逻辑 (scenes/rail_planner.py — 独立, 不进入 IK)
+================================================================================
+物理模型:
+  scene.move_rail(x): x = 行程 ∈ [0, rail_length=1.0]
+    → robot.set_pos([x - rail_length/2, -0.5, 0.02])
+    → 滑轨移动 = 机械臂 base 整体沿 x 平移 (set_pos 直接改 base 世界位姿)
+  初始 x=0.5 → base 世界 x = 0 (原点)
+
+RailPlanner:
+  ARM_REF = 0.45           目标点相对 base 的理想前方距离 (Franka 可达舒适区)
+  world_to_travel(X) = clamp(X - ARM_REF + rail_length/2, 0, rail_length)
+                        # 让世界点 X 落在 base 前方 0.45m 处的行程
+  move_to_grasp(gx)   = move_to_world(gx)    # 段A: base 对准抓取点
+  move_to_place(tx)   = move_to_world(tx)    # 段B: base 对准放置点
+  align_current()     = scene.move_rail(self.x)   # 执行时每帧幂等复位
+
+为什么 IK 不用知道 rail:
+  move_rail 用 set_pos 移动整个 robot, Genesis 的 inverse_kinematics 是
+  世界系解算, 会自动考虑 base 当前世界位姿。
+  → 目标点始终传世界坐标, base 移到哪, IK 解出的关节角就让末端到哪。
+  → 绝不在 ik() 里加 rail 参数 / 改 dofs / 动 iq[7] (旧 bug: 污染 IK 后乱转)。
+
+两段式流程:
+  生成阶段:
+    rail.move_to_grasp(gx)   → 生成段A 关节角 (base=抓取位)
+    rail.move_to_place(tx)   → 生成段B 关节角 (base=放置位)   ← 必须先移再解!
+  执行阶段:
+    rail.move_to_grasp(gx)   → 复位
+    执行段A (每帧 rail.align_current() 保持 base=抓取位)
+    rail 平滑段: 40 帧, 关节保持段A最后一帧, 行程 r0(gx)→r1(tx) 线性插值,
+                 每帧 scene.move_rail(r), 物体(夹在手上, 安全高度)跟随平滑平移
+    rail.x = r1
+    执行段B (rail.align_current() 保持 base=放置位)
+
+平滑插值帧 (RAIL_STEPS=40) 与 gen_expert_data.py 完全一致:
+  切换时物体已在 above_tgt 安全高度 (离桌 ≥ 24cm), base 平移不会碰倒桌面物体。
+
+================================================================================
+6. IK 轨迹生成 (cell5 / gen 脚本)
+================================================================================
+ik(pos, quat, init_qpos=None):
+  kwargs = dict(link=hand_link, pos=world_pos, quat=grasp_quat)
+  若 init_qpos: iq=zeros(9); iq[:7]=init[:7]; iq[7]=iq[8]=0.04(手指张开)
+                kwargs["init_qpos"] = iq
+  q = robot.inverse_kinematics(**kwargs)     # 世界系链式 IK
+  返回 q[:7] (7 臂关节角)
+
+cartesian_traj(start, end, n, quat, init_q):
+  逐点 t=i/n: pos = lerp(start, end, t)
+              q = ik(pos, quat, init_qpos=q)   # 链式: 上一点做初值
+  → 末端直线插值的关节角序列 (平滑, 防 IK 跳跃)
+
+轨迹段 (S 帧数: settle=10 approach=40 descend=25 grasp=30 lift=30 move=50
+                place=25 release=10, T1 另有 rotate=12):
+  段A:
+    settle     HOME 姿态保持 ×10
+    approach   home_ee → above_pos (撞其他物体则绕行: 升→平移→降)
+    descend    above_pos → grasp_pos
+    grasp      原地夹紧 ×30 (力控制 -20N)
+    lift       grasp_pos → lift_pos = [gx, gy, 0.30]  (抬到 30cm 安全高度)
+    move       lift_pos → transit(高位略偏) → above_tgt (分两段防长距离 IK 奇异)
+  段B:
+    rotate     (仅 T1 笔筒) slerp 12 帧: 姿态 grasp_quat → 倾斜30° place_quat
+               (绕局部 y 转 30°, 不转 90°, 避免奇异点/关节极限)
+    place      above_tgt → mid1(45%) → mid2(75%) → place_pos, 中间关键帧分段下降
+    release    原地 ×10, 手指张开
+
+放置点定义 (T1 笔筒):
+  above_tgt = [tx, ty, tz + 0.08]
+  place_pos = [tx, ty, tz]        # hand 在口面上方 16cm, 松开后物体掉入
+
+================================================================================
+7. 执行循环 (cell6 / gen 脚本)
+================================================================================
+T1 (带 checkpoint + 手指力控制):
+  run_segment(seg, seg_bounds, offset, grasp_mode):
+    for j, t in enumerate(seg):
+      i = offset + j                        # 全局步索引
+      scene.send_arm_target(t[:7])          # 位置控制 7 臂
+      if grasp_mode and descend_end ≤ j < move_end:
+          scene.set_finger_force(-20.0)     # 夹紧并保持 (力控制, 位置控制不可靠)
+      else:
+          scene.set_finger_force(0.0)
+          scene.send_finger_pos(0.04)       # 张开
+      rail.align_current()                  # 幂等复位 base
+      scene.step_physics(n=5)               # 5×dt=0.05s/帧, PD 收敛
+      采帧: i%5 → frames_top/side + joint_hist;  i%2 → video_frames
+      obj_z_hist: 每帧记录 target 的 z (抬升曲线)
+      checkpoint: j==b-1 时打印 hand/target/err/指尖间距/obj 位置
+
+T2/T3/T4 (无 checkpoint, 用 send_joint_target 9D 目标含手指):
+  run_segment(seg, offset): 逐帧 send_joint_target(t) + align + step + 采帧
+
+段间 rail 平滑段 (T1~T4 一致):
+  RAIL_STEPS=40; 关节保持; rail r0→r1 线性插值; 每帧 move_rail(r)+step;
+  夹紧保持 (T1: set_finger_force(-20); T2-4: t_hold 含 F_CLOSE)
+
+================================================================================
+8. 成功判定 (gen 脚本, 方案 C 只存成功轨迹)
+================================================================================
+  obj_final = _n(target.get_pos()).squeeze()
+  grasp_ok = obj_final[2] - oz > LIFT_CHECK_DELTA     # 物体被抬起 (> 阈值)
+  place_ok = hypot(obj_final[0]-tx, obj_final[1]-ty) < success_radius
+             and obj_final[2] > tz - 0.05             # 落在目标区半径内
+  两者都 true 才写入 dataset (行为克隆学专家, 专家抓空则学生学会抓空)
+
+================================================================================
+9. 关键文件
+================================================================================
+  scenes/desk_scene_7dof.py   场景构建 + reset 域随机化 + move_rail + 状态读取
+  scenes/objects.py           OBJECT_CATALOG + TARGET_ZONES
+  scenes/rail_planner.py      独立滑轨逻辑 (RailPlanner)
+  scripts/gen_expert_data.py  数据生成 (IK 专家轨迹 + 方案C 验证 + LeRobot 格式)
+  tests/quality_check_T1~T4.ipynb  每个任务族的可视化质量检查
+  参考: persistent/Robot_synthetic_data_generation_workshop/
+================================================================================

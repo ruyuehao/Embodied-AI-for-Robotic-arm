@@ -18,6 +18,7 @@ class DeskObject:
     color: tuple = (0.5, 0.5, 0.5, 1.0)
     z_offset: float = 0.02
     can_tip_over: bool = True
+    lying: bool = False     # 横躺: 圆柱轴向转成 x (绕 y 90°), 夹爪沿 y 可夹住
     scale: float = 1.0      # MJCF/几何体缩放因子
 
 
@@ -28,13 +29,13 @@ OBJECT_CATALOG: list[DeskObject] = [
     # === pen_holder: stabilo 笔 → 细圆柱体 ===
     DeskObject(name="stabilo color pen", target_zone="pen_holder", obj_type="cylinder",
                path="blue", size=(0.01, 0.01, 0.10), color=(0.1, 0.3, 0.9, 1.0),
-               z_offset=0.08, can_tip_over=False),
+               z_offset=0.01, can_tip_over=False, lying=True),
     DeskObject(name="stabilo color pen", target_zone="pen_holder", obj_type="cylinder",
                path="red", size=(0.01, 0.01, 0.10), color=(0.9, 0.1, 0.1, 1.0),
-               z_offset=0.08, can_tip_over=False),
+               z_offset=0.01, can_tip_over=False, lying=True),
     DeskObject(name="stabilo color pen", target_zone="pen_holder", obj_type="cylinder",
                path="green", size=(0.01, 0.01, 0.10), color=(0.1, 0.8, 0.2, 1.0),
-               z_offset=0.08, can_tip_over=False),
+               z_offset=0.01, can_tip_over=False, lying=True),
 
     # === desk: MJCF (.obj 文件) ===
     DeskObject(name="gum box", target_zone="desk", obj_type="mjcf",
@@ -73,7 +74,7 @@ TARGET_ZONES: list[TargetZone] = [
     TargetZone(name="pen_holder", zone_type="mesh",
                mesh_path=f"{CUSTOM}/penbox.glb",
                base_position=[0.30, 0.20, 0.025], random_range=0.03,
-               scale=0.05),
+               scale=0.02),
     # 托盘: 杂物收纳目标区 (彩色垫板, 桌面右前)
     TargetZone(name="tray", zone_type="box",
                mesh_path="",

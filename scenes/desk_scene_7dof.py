@@ -31,7 +31,10 @@ class SceneConfig7DoF:
     # ---- 域随机化 ----
     num_objects: tuple = (6, 10)
     spawn_range_x: tuple = (-0.20, 0.20)   # 避开目标区(笔筒/tray/书堆), 只在桌面中央区
-    spawn_range_y: tuple = (-0.10, 0.10)
+    # y 范围必须保证可达: base y=-0.5, 物体 y 差 ≤0.55 才能被 IK 解出
+    # (0.55² + z² < 0.855² 臂展), 之前 y=0.09 差 0.59 导致 IK 不可达
+    spawn_range_y: tuple = (-0.05, 0.05)
+    object_whitelist: Optional[set] = None  # 只 spawn 这些物体 (None = 全部)
     max_rotation_xy: float = 0.3
     gap: float = 0.01
     settle_steps: int = 8
@@ -99,6 +102,11 @@ class DeskScene7DoF:
         )
 
         # 目标区：笔筒(Mesh) + 托盘/书堆(Box 垫板)
+        # 注意: 位置有域随机化扰动, 放置逻辑必须读取这里存的实际位置, 不能硬编码
+        self._zone_positions: dict = {}   # name -> [x, y, z] 实际位置
+        self._zone_mouth: dict = {}       # name -> 目标面/口部 z (m)
+        self._zone_entities: dict = {}    # name -> 实体 (mesh 需 build 后测 AABB)
+        self._zone_local_half: dict = {}  # name -> 局部 OBB 半轴 (旋转矩阵顶面用)
         for zone in TARGET_ZONES:
             p = list(zone.base_position)
             p[0] += random.uniform(-zone.random_range, zone.random_range)
@@ -110,11 +118,16 @@ class DeskScene7DoF:
                     gs.morphs.Box(pos=p, size=zone.size, fixed=True),
                     surface=gs.surfaces.Rough(color=zone.color),
                 )
+                self._zone_positions[zone.name] = p
+                self._zone_mouth[zone.name] = p[2] + zone.size[2] / 2
             else:
-                self._scene.add_entity(
+                e = self._scene.add_entity(
                     gs.morphs.Mesh(file=zone.mesh_path, pos=p, scale=zone.scale, fixed=True),
                     surface=gs.surfaces.Rough(color=(0.2, 0.6, 0.3, 1.0)),
                 )
+                self._zone_positions[zone.name] = p
+                self._zone_entities[zone.name] = e
+                self._zone_mouth[zone.name] = None   # scene.build() 后测 AABB
 
         # 物体池
         HIDE = (0.0, -5.0, -1.0)
@@ -156,6 +169,18 @@ class DeskScene7DoF:
 
         self._scene.build()
 
+        # 测 mesh 目标区口部高度 (笔筒): AABB 顶面 = 口部
+        for name, e in self._zone_entities.items():
+            lo, hi = e.get_AABB()
+            hi_z = hi.cpu().numpy() if hasattr(hi, "cpu") else np.array(hi)
+            lo_z = lo.cpu().numpy() if hasattr(lo, "cpu") else np.array(lo)
+            self._zone_mouth[name] = float(np.squeeze(hi_z)[2])
+            # fixed mesh quat=identity → AABB 尺寸 = 局部尺寸 (OBB 半轴)
+            self._zone_local_half[name] = (np.squeeze(hi_z) - np.squeeze(lo_z)) / 2.0
+        for nm, mz in self._zone_mouth.items():
+            half_disp = self._zone_local_half.get(nm, "box垫板无半轴")
+            print(f"   [目标区] {nm}: pos={self._zone_positions[nm]} 口面z={mz:.3f} 半轴={half_disp}")
+
         # Franka DOF 控制器配置
         KP = np.array([4500, 4500, 3500, 3500, 2000, 2000, 2000, 100, 100], dtype=np.float32)
         KV = np.array([450, 450, 350, 350, 200, 200, 200, 10, 10], dtype=np.float32)
@@ -187,13 +212,14 @@ class DeskScene7DoF:
         result = orig.reset()
         self.spawned_objects = orig.spawned_objects
 
-        # 重置机器人到 HOME 位姿 (轨迹起点假设 = HOME_QPOS)
+        # 重置机器人到固定 HOME 位姿 (机械臂不做域随机化, 每次起点一致)
         home = np.array([0, -0.3, 0, -2.2, 0, 2.0, 0.79, 0.04, 0.04], dtype=np.float32)
-        try:
-            self._robot.set_qpos(home)
-            self._robot.zero_all_dofs_velocity()
-        except Exception:
-            pass
+        self._robot.set_qpos(home)
+        self._robot.zero_all_dofs_velocity()
+        # 物理稳定: 控制器收敛到 HOME, 避免视频开头机械臂乱动
+        for _ in range(20):
+            self._robot.control_dofs_position(home, list(range(9)))
+            self._scene.step()
         return result
 
     # ================================================================
@@ -248,6 +274,21 @@ class DeskScene7DoF:
     def send_joint_target(self, target: np.ndarray) -> None:
         """直接设置 9D 关节目标（7 arm + 2 finger），用于 IK 轨迹回放."""
         self._robot.control_dofs_position(target, list(range(9)))
+
+    def send_arm_target(self, arm: np.ndarray) -> None:
+        """只控制 7 个手臂关节 (手指另用 force/pos 控制)."""
+        self._robot.control_dofs_position(np.array(arm, dtype=np.float32), list(range(7)))
+
+    def send_finger_pos(self, p: float) -> None:
+        """手指位置控制 (张开 0.04 / 闭合 0.0)."""
+        self._robot.control_dofs_position(np.array([p, p], dtype=np.float32), [7, 8])
+
+    def set_finger_force(self, f: float) -> None:
+        """手指力控制: 负力 = 夹紧 (官方 grasp 示例做法).
+
+        Franka 手指是 tendon 驱动, 位置控制不可靠, 闭合必须用 force.
+        """
+        self._robot.control_dofs_force(np.array([f, f], dtype=np.float32), [7, 8])
 
     def move_rail(self, x: float) -> None:
         cfg = self.config
