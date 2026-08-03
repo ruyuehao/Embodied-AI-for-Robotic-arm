@@ -1,0 +1,96 @@
+========================================================
+T1 抓取(机械臂抓笔)踩坑记录
+项目: /persistent/mine (7-DOF Franka + 滑轨, Genesis 1.2.3)
+最终成功版本: tests/grasp_T1_v5.ipynb
+========================================================
+
+一、最终成功的抓取逻辑(一句话)
+  OBB 定位(8顶点均值=笔中心) → descend 到位(水平对准+垂直下降+闭环补正)
+  → 位置控制插值闭合(KP=1000) → 碰到笔后【继续位置压紧】(PD力=KP×误差, 不依赖力控)
+  → 间距收敛判定"夹住" → 保持压紧等待 1s → 抬升全程手指保持压紧。
+
+二、踩过的坑(按时间顺序, 每个都真实导致抓取失败)
+
+[坑1] 夹持面偏移量算错 (FINGER_TIP_OFFSET=0.0584)
+  现象: grasp_z 要求指尖插进桌面 1.2cm, 机械臂下降被顶住。
+  原因: 0.0584 只是 hand→finger joint 的距离, 少算了 pad1 夹持面的偏移 0.0445。
+  修复: PAD_Z = 0.0584 + 0.0445 = 0.1029 (panda.xml 两段偏移相加)。
+
+[坑2] 执行层 PD 跟踪差 (step_physics(n=5) 每帧物理推进不足)
+  现象: hand 位置滞后轨迹目标 0.33m, FIX 段 z 掉 8cm, 手指碰扫物体。
+  修复: 执行改用运动学 set_qpos 回放 (位置直接设, 误差 ~1mm)。
+
+[坑3] 力控闭合被物理阻尼限速
+  现象: 力控 0.5~2.0N, 20 子步只闭 0.1cm, 加力速度几乎不变 (0.5→2N 速度不变)。
+  结论: 力控路径的手指移动速度受关节阻尼/摩擦限制, 与力大小无关。
+  修复: 放弃力控闭合, 改位置控制。
+
+[坑4] 位置控制 KP=100 太弱
+  现象: 阶跃目标(0.04→0 一步到位)+ KP=100, 力=KP×误差≈4N 仍推不动, 手指停在 5.3cm。
+  深层: 每帧目标只超前 0.875mm 时, 力=100×0.000875≈0.09N, 比力控还小。
+  修复: 手指 KP 100→1000 (desk_scene_7dof.py), KV 10→30;
+        闭合目标每帧小幅插值(不是阶跃), 力≈1N 量级, 速度可控且不冲击。
+
+[坑5] 接触检测报错: module 'genesis' has no attribute 'rigid_solver'
+  原因: desk_scene_7dof.py 里 self._gs = gs 存的是【genesis 模块】;
+        genesis scene 实例是 self._scene。
+  修复: SCENE._gs.rigid_solver → SCENE._scene.rigid_solver。
+
+[坑6] 官方 slerp 的 t 必须传数组
+  现象: TypingError: Unknown attribute 'reshape' of type float64 (numba 编译)。
+  原因: gs.utils.geom.slerp 是 numba 编译的, t 传 Python 标量 i/n 报错。
+  修复: slerp(q0, q1, np.array([i/n], dtype=np.float32))。
+
+[坑7] plan_rotate 把姿态当关节传 IK
+  现象: ValueError: could not broadcast input array from shape (4,) into shape (7,)。
+  原因: q0 是 hand 姿态(4D 四元数), 被当成 IK 的 init 关节(7D)。
+  修复: plan_rotate 增加 init 参数(首帧 7D 关节), 姿态只用于 slerp。
+
+[坑8] 力读数恒 0 的误判 (差点改错方向)
+  现象: 力控命令发了(驱动力=-1.5N 生效), 但 get_dofs_force 实测 0。
+  原因: get_dofs_force 返回【约束力/内力】(空合时=0 正常);
+        get_dofs_control_force 才是控制命令值(FORCE 模式=clamp 后的力)。
+  教训: 先确认 API 语义再下结论, 否则会把"读数问题"误判成"力控坏了"。
+
+[坑9] "夹住"判定被力读数误导
+  现象: 用"实测力>0.5N"当夹住条件, 力读数恒 0 → 永远判空合中止。
+  修复: 改用物理信号【间距收敛】——手指被笔挡住后, 指尖间距不再缩(Δ<0.15cm/轮)
+        = 夹住。不依赖接触力读数。
+
+[坑10] 阶段A"碰到就判夹住"(没有压紧力)
+  现象: 位置插值碰到笔(gap≈2cm 双侧接触)直接 grasped=True → 抬升 0cm。
+  原因: 碰到≠夹住, 此时手指只是轻触笔, 无压紧力。
+  修复: 碰到物体后【不判夹住】, 继续位置插值到更闭目标(0.003),
+        PD 误差产生持续压紧力, 间距收敛才判夹住。
+
+[坑11] descend 后 hand 的 y 方向偏差 1.4cm
+  现象: 手指闭拢方向(y)与笔错开, 空合。
+  修复: descend 后闭环检查 hand xy vs 目标, 偏差>5mm 就在当前高度水平补正
+        (最多 3 次)。
+
+[坑12] 指尖间距(gap) ≠ pad 夹持面间距
+  关键认识: 指尖间距是 left/right_finger link 的距离;
+        pad1 中心相对手指体 y=0.0055、半厚 0.004,
+        即 pad 夹持面在手指体外侧约 0.95cm。
+  现象: gap 停在 1.9cm 时 pad 面约 1.6cm, 已穿透笔(2cm)0.4cm,
+        但接触力读数仍 0 → 别依赖接触力读数。
+
+三、最终成功的关键物理事实
+  1) 手指被笔挡住 = 碰撞有效 (若无效会直接闭到 <0.8cm 触发空合)。
+  2) 压紧力 = KP × (目标位置 − 笔挡住的实际位置):
+       目标 0.003, 笔挡住手指在 ~0.0097 → 力 ≈ 1000×0.0067 ≈ 6.7N,
+       与接触力读数无关, 物理可靠。
+  3) 摩擦力 = 2×μ×F = 2×2.0×6.7 ≈ 27N ≫ 笔重 0.31N → 抬升不滑脱。
+  4) 抬升全程 send_finger_pos(0.003) 保持压紧(不要中途松手/切力控)。
+
+四、可复用的 API 要点 (Genesis 1.2.3)
+  - get_dofs_force      = 约束力/内力(空合 0), 不是驱动力。
+  - get_dofs_control_force = 控制命令值(FORCE 模式 = clamp 后力)。
+  - get_contacts(with_entity=obj) 返回 dict: link_a/link_b/position/force_a;
+    link 名用 scene.rigid_solver.links[idx].name, geom 无公开 name。
+  - control_dofs_force 会设 ctrl_mode=FORCE, 之后若再 control_dofs_position
+    同 dof 会把 mode 覆盖回 POSITION (力控失效)。
+  - gs.utils.geom.slerp 的 t 必须是数组。
+  - 笔物理: cylinder r=0.01 L=0.10, 密度默认 600→1000, 重 0.19~0.31N;
+    friction=2.0 (objects.py), pad 默认 1.0 → 接触摩擦取 min≈1.0。
+========================================================

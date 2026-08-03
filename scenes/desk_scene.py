@@ -112,8 +112,10 @@ class DeskScene:
                     gs.morphs.MJCF(file=obj_def.path, pos=HIDE),
                 )
             elif obj_def.obj_type == "cylinder":
+                mat = gs.materials.Rigid(friction=obj_def.friction) if obj_def.friction else None
                 e = self._scene.add_entity(
                     gs.morphs.Cylinder(pos=HIDE, radius=obj_def.size[0], height=obj_def.size[2]),
+                    material=mat,
                     surface=gs.surfaces.Rough(color=obj_def.color),
                 )
             else:  # box
@@ -156,7 +158,9 @@ class DeskScene:
         pool_idx_all = list(range(len(self._pool)))
         if getattr(cfg, "object_whitelist", None):
             pool_idx_all = [i for i in pool_idx_all if self._pool[i][0].name in cfg.object_whitelist]
-        num = random.randint(cfg.num_objects[0], min(cfg.num_objects[1], len(pool_idx_all)))
+        hi = min(cfg.num_objects[1], len(pool_idx_all))
+        lo = min(cfg.num_objects[0], hi)   # 白名单物体少于下限时 clamp, 避免 randint 空范围
+        num = random.randint(lo, hi)
         idxs = random.sample(pool_idx_all, num)
 
         # 大物体优先排序：MJCF 实体通常比圆柱/方块大

@@ -42,7 +42,7 @@ class SceneConfig7DoF:
     # ---- 相机 ----
     cam_top_pos: tuple = (0.0, -0.15, 2.0)    # 抬高+后移, 完整俯拍导轨+机械臂
     cam_top_lookat: tuple = (0.0, -0.15, 0.05)
-    cam_side_pos: tuple = (0.0, 1.7, 1.0)     # 拉远, 完整侧拍机械臂(0~1.1m 高)
+    cam_side_pos: tuple = (1.7, 0.0, 1.0)     # 侧面 (x 方向): 看清夹爪开合 + 沿导轨移动
     cam_side_lookat: tuple = (0.0, -0.1, 0.35)
     cam_fov: float = 55.0
     cam_resolution: tuple = (640, 480)
@@ -136,10 +136,12 @@ class DeskScene7DoF:
                 e = self._scene.add_entity(
                     gs.morphs.MJCF(file=obj_def.path, pos=HIDE, scale=obj_def.scale))
             elif obj_def.obj_type == "cylinder":
+                mat = gs.materials.Rigid(friction=obj_def.friction) if obj_def.friction else None
                 e = self._scene.add_entity(
                     gs.morphs.Cylinder(
                         pos=HIDE, radius=obj_def.size[0], height=obj_def.size[2],
                     ),
+                    material=mat,
                     surface=gs.surfaces.Rough(color=obj_def.color),
                 )
             else:
@@ -169,12 +171,17 @@ class DeskScene7DoF:
 
         self._scene.build()
 
-        # 测 mesh 目标区口部高度 (笔筒): AABB 顶面 = 口部
+        # 测 mesh 目标区口部高度 (笔筒): 优先用实测口沿 (不含插笔), 否则 AABB 顶面
         for name, e in self._zone_entities.items():
             lo, hi = e.get_AABB()
             hi_z = hi.cpu().numpy() if hasattr(hi, "cpu") else np.array(hi)
             lo_z = lo.cpu().numpy() if hasattr(lo, "cpu") else np.array(lo)
-            self._zone_mouth[name] = float(np.squeeze(hi_z)[2])
+            z_zone = next(z for z in TARGET_ZONES if z.name == name)
+            if z_zone.mouth_local_z is not None:
+                # 口沿 = mesh 基准 z + 实测口沿局部 z (笔筒身, 非插笔笔尖)
+                self._zone_mouth[name] = float(self._zone_positions[name][2]) + z_zone.mouth_local_z
+            else:
+                self._zone_mouth[name] = float(np.squeeze(hi_z)[2])
             # fixed mesh quat=identity → AABB 尺寸 = 局部尺寸 (OBB 半轴)
             self._zone_local_half[name] = (np.squeeze(hi_z) - np.squeeze(lo_z)) / 2.0
         for nm, mz in self._zone_mouth.items():
@@ -182,8 +189,10 @@ class DeskScene7DoF:
             print(f"   [目标区] {nm}: pos={self._zone_positions[nm]} 口面z={mz:.3f} 半轴={half_disp}")
 
         # Franka DOF 控制器配置
-        KP = np.array([4500, 4500, 3500, 3500, 2000, 2000, 2000, 100, 100], dtype=np.float32)
-        KV = np.array([450, 450, 350, 350, 200, 200, 200, 10, 10], dtype=np.float32)
+        # ★ 手指 KP/KV 提到 1000/30: 位置控制力=KP×目标超前, 原 KP=100 每帧超前1mm 只有 0.1N → 闭合 0.5cm/s 太慢;
+        #   KP=1000 时力≈1-2N, 速度上限≈6cm/s, 能跟上插值且不挤飞 (夹住即停)
+        KP = np.array([4500, 4500, 3500, 3500, 2000, 2000, 2000, 1000, 1000], dtype=np.float32)
+        KV = np.array([450, 450, 350, 350, 200, 200, 200, 30, 30], dtype=np.float32)
         FR_L = np.array([-87, -87, -87, -87, -12, -12, -12, -100, -100], dtype=np.float32)
         FR_U = np.array([87, 87, 87, 87, 12, 12, 12, 100, 100], dtype=np.float32)
         all_dof = list(range(9))
@@ -273,7 +282,7 @@ class DeskScene7DoF:
 
     def send_joint_target(self, target: np.ndarray) -> None:
         """直接设置 9D 关节目标（7 arm + 2 finger），用于 IK 轨迹回放."""
-        self._robot.control_dofs_position(target, list(range(9)))
+        self._robot.control_dofs_position(np.asarray(target, dtype=np.float32), list(range(9)))
 
     def send_arm_target(self, arm: np.ndarray) -> None:
         """只控制 7 个手臂关节 (手指另用 force/pos 控制)."""
