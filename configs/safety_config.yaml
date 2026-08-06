@@ -1,27 +1,36 @@
-# 安全层配置：动作过滤、边界检查、看门狗
+# Safety layer configuration: action filtering, bimanual interference, boundary checks, watchdog
 
 safety:
-  # 速度限制
+  # velocity limits
   velocity:
-    max_joint_velocity: 1.5         # 最大关节速度 (rad/s)
-    max_end_effector_velocity: 0.5  # 末端最大速度 (m/s)
+    max_joint_velocity: 1.5         # max joint velocity (rad/s)
+    max_end_effector_velocity: 0.5  # max end-effector velocity (m/s)
 
-  # 工作空间边界 (m)
+  # workspace boundaries (m) — reachable range of both arm end effectors
   workspace:
-    x: [-0.5, 0.5]
-    y: [-0.5, 0.5]
-    z: [ 0.0, 0.8]
+    x: [-0.8, 0.8]
+    y: [-0.8, 0.8]
+    z: [ 0.5, 1.4]
 
-  # 奇异点检测
+  # ★ bimanual interference (plan_updata.txt)
+  interference:
+    min_arm_distance: 0.10          # min safe distance between arm end effectors (m); forced interruption below this value
+    # opposite-side restricted zones (prevents penetration): left arm is forbidden from the right arm's zone, right arm from the left arm's zone
+    # format: [x_min, y_min, z_min], [x_max, y_max, z_max]; None = disabled
+    left_restricted_zone: null      # zone the left arm is forbidden from entering (relative to base origin)
+    right_restricted_zone: null     # zone the right arm is forbidden from entering
+
+  # singularity detection
   singularity:
     enabled: true
     condition_number_threshold: 50.0
+    limit_margin: 0.05               # within 10% of joint limits is considered near-singular
 
-  # 看门狗
+  # watchdog
   watchdog:
-    vla_timeout: 0.1                # VLA 推理超时 (s)，超过触发 E-Stop
-    llm_timeout: 30.0               # LLM 推理超时 (s)
+    vla_timeout: 0.1                # VLA inference timeout (s); triggers E-Stop when exceeded
+    llm_timeout: 30.0               # LLM inference timeout (s)
 
-  # E-Stop 行为
+  # E-Stop behavior
   estop:
     action: "hold_position"         # hold_position / gravity_compensation / zero_torque

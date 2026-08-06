@@ -1,10 +1,10 @@
 """
-VisualProcessor：视觉预处理器。
+VisualProcessor: visual preprocessor.
 
-职责：
-1. 维护感知寄存器（环形缓冲区），存储最近 N 帧 RGB 图像
-2. 针对 Qwen3-VL 输入要求进行预处理（Resize + Normalize）
-3. 严格控制视觉 Token 数量以平衡推理速度与显存
+Responsibilities:
+1. Maintain a perception register (ring buffer) storing the most recent N RGB image frames
+2. Preprocess for Qwen3-VL input requirements (Resize + Normalize)
+3. Strictly control the visual token count to balance inference speed and GPU memory
 """
 
 from collections import deque
@@ -14,27 +14,27 @@ import numpy as np
 
 class RingBuffer:
     """
-    环形缓冲区 — 存储最近 N 帧原始图像。
+    Ring buffer — stores the most recent N raw image frames.
 
-    用途：LLM 请求视觉快照时零延迟取图，
-    无需等待相机刷新或调用 env.render()。
+    Purpose: zero-latency image fetching when the LLM requests a visual snapshot,
+    without waiting for the camera to refresh or calling env.render().
     """
 
     def __init__(self, capacity: int = 5):
         self._buffer: deque[np.ndarray] = deque(maxlen=capacity)
 
     def push(self, frame: np.ndarray) -> None:
-        """存入新帧。"""
+        """Store a new frame."""
         self._buffer.append(frame.copy())
 
     def get_latest(self) -> Optional[np.ndarray]:
-        """获取最新帧（索引 -1），耗时 <1ms。"""
+        """Get the latest frame (index -1), takes <1ms."""
         if len(self._buffer) == 0:
             return None
         return self._buffer[-1].copy()
 
     def get_frame(self, index: int) -> Optional[np.ndarray]:
-        """按索引取帧。0 最旧，-1 最新。"""
+        """Get a frame by index. 0 is the oldest, -1 is the latest."""
         try:
             return self._buffer[index].copy()
         except IndexError:
@@ -45,26 +45,26 @@ class RingBuffer:
         return len(self._buffer)
 
     def clear(self) -> None:
-        """清空缓冲区。"""
+        """Clear the buffer."""
         self._buffer.clear()
 
 
 class VisualProcessor:
     """
-    Qwen3-VL 视觉预处理管线。
+    Qwen3-VL visual preprocessing pipeline.
 
-    处理流程：
-    1. 从 RingBuffer 取原始图像
-    2. Resize 到受控分辨率（限制视觉 Token 数量）
-    3. Normalize（Qwen3-VL 预训练统计量）
-    4. 转换为 Tensor
+    Processing flow:
+    1. Fetch the raw image from the RingBuffer
+    2. Resize to a controlled resolution (limits the visual token count)
+    3. Normalize (Qwen3-VL pretrained statistics)
+    4. Convert to Tensor
     """
 
     def __init__(
         self,
         min_pixels: int = 200704,      # 256 * 28 * 28
         max_pixels: int = 802816,      # 512 * 28 * 28
-        mean: tuple = (0.5, 0.5, 0.5),          # Qwen3-VL 原生归一化
+        mean: tuple = (0.5, 0.5, 0.5),          # Qwen3-VL native normalization
         std: tuple = (0.5, 0.5, 0.5),
         dtype: str = "float16",
     ):
@@ -76,15 +76,15 @@ class VisualProcessor:
 
     def preprocess(self, image: np.ndarray) -> np.ndarray:
         """
-        预处理单帧图像。
+        Preprocess a single image frame.
 
         Args:
-            image: uint8 RGB 图像 (H, W, 3)
+            image: uint8 RGB image (H, W, 3)
 
         Returns:
-            预处理后的 Tensor-ready 数组
+            Preprocessed Tensor-ready array
         """
-        # 1. Resize — 控制 Token 数量
+        # 1. Resize - control the token count
         h, w = image.shape[:2]
         pixels = h * w
         if pixels > self._max_pixels:
@@ -92,20 +92,20 @@ class VisualProcessor:
         elif pixels < self._min_pixels:
             image = self._resize_to_min(image)
 
-        # 2. 归一化到 [0, 1]
+        # 2. Normalize to [0, 1]
         image = image.astype(np.float32) / 255.0
 
         # 3. Normalize
         image = (image - self._mean) / self._std
 
-        # 4. 转换 dtype
+        # 4. Convert dtype
         if self._dtype == "float16":
             image = image.astype(np.float16)
 
         return image
 
     def _resize_to_max(self, image: np.ndarray) -> np.ndarray:
-        """缩放使得总像素 ≤ max_pixels。"""
+        """Resize so the total pixel count is <= max_pixels."""
         import cv2
         h, w = image.shape[:2]
         scale = (self._max_pixels / (h * w)) ** 0.5
@@ -113,7 +113,7 @@ class VisualProcessor:
         return cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
 
     def _resize_to_min(self, image: np.ndarray) -> np.ndarray:
-        """缩放使得总像素 ≥ min_pixels。"""
+        """Resize so the total pixel count is >= min_pixels."""
         import cv2
         h, w = image.shape[:2]
         scale = (self._min_pixels / (h * w)) ** 0.5
@@ -123,7 +123,7 @@ class VisualProcessor:
     @staticmethod
     def estimate_visual_tokens(image: np.ndarray) -> int:
         """
-        估算给定图像产生的视觉 Token 数量。
+        Estimate the number of visual tokens produced by the given image.
 
         Qwen3-VL: num_visual_tokens ≈ pixels / (28*28)
         """

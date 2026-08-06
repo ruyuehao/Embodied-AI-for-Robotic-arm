@@ -1,1 +1,1 @@
-# 环境接口：Genesis + LeRobot 适配
+# Environment interface: Genesis + LeRobot adapter

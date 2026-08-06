@@ -1,1 +1,1 @@
-# SmolVLA + Qwen3-VL-4B 双脑常驻机器人控制系统
+# SmolVLA + Qwen3-VL-4B dual-brain persistent robot control system

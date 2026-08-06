@@ -1,0 +1,65 @@
+{
+  "user_command": "pass the red book on the desk to the right arm, then put it on the bookshelf",
+  "task": "handover_book",
+  "policy": "/persistent/mine/checkpoints/smolvla_bimanual_v2/final",
+  "device": "cuda",
+  "torch": "2.9.1+rocm7.2.1.gitff65f5bc",
+  "gpu": "AMD Radeon Graphics",
+  "vram_gb": 51.5,
+  "flow": "complex command -> visual snapshot (3 cams) -> LLM decompose -> SmolVLA -> dual-arm execution",
+  "snapshot_s": 0.01,
+  "llm_load_s": 26.25,
+  "llm_vram_gb": 8.96,
+  "llm_infer_s": 2.71,
+  "llm_instruction": "pick up the red book with the left arm and pass it to the right arm, then put it on the bookshelf",
+  "llm_task_match": "handover_book",
+  "vla_load_s": 18.02,
+  "vla_total_vram_gb": 10.17,
+  "loop_s": 11.19,
+  "steps_run": 200,
+  "step_time_s": 0.056,
+  "n_safety_blocks": 23,
+  "phases": {
+    "idle": 57,
+    "grasping": 143
+  },
+  "gpu_samples": [
+    {
+      "step": 0,
+      "vram_used_gb": "18936868864",
+      "gpu_use_pct": "2",
+      "temp_c": "====================================== Temperature =======================================",
+      "power_w": "47.0"
+    },
+    {
+      "step": 40,
+      "vram_used_gb": "17857110016",
+      "gpu_use_pct": "47",
+      "temp_c": "====================================== Temperature =======================================",
+      "power_w": "59.0"
+    },
+    {
+      "step": 80,
+      "vram_used_gb": "17857110016",
+      "gpu_use_pct": "53",
+      "temp_c": "====================================== Temperature =======================================",
+      "power_w": "58.0"
+    },
+    {
+      "step": 120,
+      "vram_used_gb": "17857110016",
+      "gpu_use_pct": "54",
+      "temp_c": "====================================== Temperature =======================================",
+      "power_w": "63.0"
+    },
+    {
+      "step": 160,
+      "vram_used_gb": "17857110016",
+      "gpu_use_pct": "52",
+      "temp_c": "====================================== Temperature =======================================",
+      "power_w": "66.0"
+    }
+  ],
+  "video": "/persistent/mine/demo_output/dual_brain_demo.gif",
+  "total_s": 167.8
+}

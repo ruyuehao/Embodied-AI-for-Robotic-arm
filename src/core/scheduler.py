@@ -1,8 +1,8 @@
 """
-AgentScheduler：状态机调度器。
+AgentScheduler: state-machine scheduler.
 
-管理系统在 IDLE / PLANNING / ACTING 之间的状态转换，
-协调 LLM 热备激活、视觉快照流程和 VLA 执行。
+Manages the state transitions of the system between IDLE / PLANNING / ACTING,
+and coordinates LLM hot-standby activation, the visual snapshot flow and VLA execution.
 """
 
 import asyncio
@@ -17,25 +17,26 @@ from .event_definitions import (
 )
 
 from ..brain.prompts import (
-    SYSTEM_PROMPT, build_text_prompt, build_visual_prompt, extract_instruction,
+    SYSTEM_PROMPT_BIMANUAL, build_text_prompt, build_visual_prompt,
+    extract_instruction, normalize_instruction,
 )
 
 
 class SchedulerState(Enum):
-    """调度器状态"""
-    IDLE = "idle"                   # 待机：LLM 热备，VLA 维持姿态
-    PLANNING = "planning"           # 规划中：LLM 推理进行中
-    ACTING = "acting"               # 执行中：VLA 控制机器人
+    """Scheduler states"""
+    IDLE = "idle"                   # Standby: LLM hot-standby, VLA holds posture
+    PLANNING = "planning"           # Planning: LLM inference in progress
+    ACTING = "acting"               # Acting: VLA controls the robot
 
 
 class AgentScheduler:
     """
-    双速调度器。
+    Dual-speed scheduler.
 
-    核心职责：
-    1. 监听 EventBus，根据事件类型决定状态转换
-    2. 管理 LLM 热备生命周期（激活 → 推理 → 释放 KV Cache）
-    3. 协调视觉快照请求的整个流程
+    Core responsibilities:
+    1. Listen to the EventBus and decide state transitions based on event type
+    2. Manage the LLM hot-standby lifecycle (activate → infer → release KV Cache)
+    3. Coordinate the whole visual snapshot request flow
     """
 
     def __init__(self, event_bus: EventBus):
@@ -44,28 +45,30 @@ class AgentScheduler:
         self._consecutive_anomalies: int = 0
         self._max_anomalies_before_snapshot: int = 3
         self._last_snapshot_time: float = 0.0
-        self._min_snapshot_interval: float = 2.0  # 秒
+        self._min_snapshot_interval: float = 2.0  # seconds
 
-        # 工作记忆
+        # Working memory
         self._working_memory: list[str] = []
 
-        # 外部模块引用（初始化后注入）
+        # References to external modules (injected after initialization)
         self._orchestrator = None       # LLMOrchestrator
         self._vla_wrapper = None        # SmolVLAWrapper
         self._visual_processor = None   # VisualProcessor
         self._safety_filter = None      # SafetyFilter
         self._ring_buffer = None        # RingBuffer
+        self._snapshot_service = None   # SnapshotService
 
     def inject_dependencies(
         self, orchestrator, vla_wrapper, visual_processor,
-        safety_filter, ring_buffer,
+        safety_filter, ring_buffer, snapshot_service=None,
     ) -> None:
-        """注入所有外部依赖模块。"""
+        """Inject all external dependency modules."""
         self._orchestrator = orchestrator
         self._vla_wrapper = vla_wrapper
         self._visual_processor = visual_processor
         self._safety_filter = safety_filter
         self._ring_buffer = ring_buffer
+        self._snapshot_service = snapshot_service
 
     @property
     def state(self) -> SchedulerState:
@@ -73,19 +76,19 @@ class AgentScheduler:
 
     async def run(self) -> None:
         """
-        主循环：持续消费事件并调度。
+        Main loop: continuously consume events and dispatch them.
 
-        在独立 asyncio Task 中运行，不阻塞物理线程。
-        consume() 返回 None 时退出。
+        Runs in its own asyncio Task and does not block the physics thread.
+        Exits when consume() returns None.
         """
         while True:
             event = await self._event_bus.consume()
             if event is None:
-                break  # 总线已停止
+                break  # Bus stopped
             await self._dispatch(event)
 
     async def _dispatch(self, event: Event) -> None:
-        """根据事件类型分发到对应处理函数。"""
+        """Dispatch an event to its handler based on event type."""
         match event.type:
             case EventType.USER_COMMAND:
                 await self._handle_user_command(event)
@@ -98,70 +101,74 @@ class AgentScheduler:
             case EventType.TASK_COMPLETE:
                 await self._handle_task_complete(event)
 
-    # ---- 处理函数 ----
+    # ---- Handlers ----
 
     async def _handle_user_command(self, event: UserCommandEvent) -> None:
         """
-        用户指令流程：
-        1. PLANNING → LLM 推理 → 自然语言指令
-        2. 指令注入 SmolVLA wrapper
-        3. ACTING → VLA 高频执行
+        User command flow:
+        1. PLANNING → LLM inference → natural-language instruction
+        2. Instruction injected into the SmolVLA wrapper
+        3. ACTING → VLA runs at high frequency
         """
         self._state = SchedulerState.PLANNING
 
-        # 添加到工作记忆
-        self._working_memory.append(f"[用户] {event.text}")
+        # Append to working memory
+        self._working_memory.append(f"[User] {event.text}")
 
-        # LLM 推理（阻塞，通过 run_in_executor 避免阻塞事件循环）
+        # LLM inference (blocking; run in executor to avoid blocking the event loop)
         loop = asyncio.get_event_loop()
         orchestrator = self._orchestrator
 
         orchestrator.activate_context()
-        prompt = build_text_prompt(event.text, self._working_memory)
 
-        raw_response = await loop.run_in_executor(
-            None, orchestrator.infer_text, SYSTEM_PROMPT, prompt,
+        # Dual-arm decision inference (output aligned with the training set task format)
+        decision = await loop.run_in_executor(
+            None, orchestrator.infer_bimanual_task,
+            event.text, self._working_memory,
         )
+        raw_response = decision["raw"]
 
-        # 检查是否需要视觉快照
-        if "<NEED_VISION>" in raw_response:
+        # Check whether a visual snapshot is needed
+        if decision["need_vision"] or "<NEED_VISION>" in raw_response:
             snapshot_event = VisualSnapshotRequestEvent(
-                reason="LLM 请求视觉快照",
+                reason="LLM requested a visual snapshot",
                 triggered_by="llm",
             )
             await self._event_bus.publish(snapshot_event)
             self._state = SchedulerState.IDLE
             return
 
-        # 提取指令
-        instruction = extract_instruction(raw_response)
-        self._working_memory.append(f"[LLM] {instruction}")
+        # Extract the instruction (already normalized with \n terminator)
+        instruction = decision["instruction"]
+        self._working_memory.append(f"[LLM] {instruction.strip()}")
+        if decision["task_name"]:
+            self._working_memory.append(f"[Task match] {decision['task_name']}")
 
-        # 注入 VLA
+        # Inject into VLA
         if self._vla_wrapper:
             self._vla_wrapper.set_instruction(instruction)
 
-        # 切换到执行
+        # Switch to acting
         self._state = SchedulerState.ACTING
 
-        # 进入 Standby（释放 KV Cache，保留权重）
+        # Enter standby (release KV Cache, keep weights)
         orchestrator.standby()
 
     async def _handle_anomaly(self, event: Event) -> None:
         """
-        物理异常累积：
-        - 连续 N 次自动触发视觉快照
-        - 触发间隔门控（避免风暴）
+        Physical anomaly accumulation:
+        - Automatically triggers a visual snapshot after N consecutive anomalies
+        - Trigger interval gating (avoids storms)
         """
         self._consecutive_anomalies += 1
         event_desc = f"{event.type.value}: {getattr(event, 'body_a', '?')}↔{getattr(event, 'body_b', '?')}"
-        self._working_memory.append(f"[异常] {event_desc}")
+        self._working_memory.append(f"[Anomaly] {event_desc}")
 
         if self._consecutive_anomalies >= self._max_anomalies_before_snapshot:
             now = time.time()
             if now - self._last_snapshot_time >= self._min_snapshot_interval:
                 snapshot_event = VisualSnapshotRequestEvent(
-                    reason=f"连续 {self._consecutive_anomalies} 次物理异常",
+                    reason=f"{self._consecutive_anomalies} consecutive physical anomalies",
                     triggered_by="auto",
                 )
                 await self._event_bus.publish(snapshot_event)
@@ -170,41 +177,65 @@ class AgentScheduler:
 
     async def _handle_visual_request(self, event: VisualSnapshotRequestEvent) -> None:
         """
-        视觉快照流程（完整热备路径）：
-        1. 从 RingBuffer 取最新帧（<1ms）
-        2. LLM 热备推理（看图决策）
-        3. 提取指令 → 写回工作记忆 → VLA 执行
+        Visual snapshot flow (full hot-standby path):
+        1. Grab the latest frame from the RingBuffer (<1ms)
+        2. LLM hot-standby inference (image-based decision)
+        3. Extract instruction → write back to working memory → VLA executes
         """
         prev_state = self._state
         self._state = SchedulerState.PLANNING
 
         loop = asyncio.get_event_loop()
 
-        # 1. 取图
-        image = None
-        if self._ring_buffer:
-            image = self._ring_buffer.get_latest()
-        if image is None:
-            print("[Scheduler] ⚠️ RingBuffer 无图像，视觉快照跳过")
+        # 1. Get images: prefer SnapshotService (3 camera views + view labels), fall back to a single RingBuffer frame
+        images = None
+        if self._snapshot_service is not None:
+            images = self._snapshot_service.get_latest_images()
+            if any(img is None for _, img in images):
+                images = None
+        if images is None and self._snapshot_service is not None:
+            try:
+                images = self._snapshot_service.capture()
+            except Exception:
+                images = None
+        if images is None and self._ring_buffer:
+            frame = self._ring_buffer.get_latest()
+            if frame is not None:
+                images = [("head view", frame)]
+
+        if not images:
+            print("[Scheduler] ⚠️ No image available, visual snapshot skipped")
             self._state = prev_state
             return
 
-        # 2. 构建视觉 prompt
+        # 2. Build the visual prompt
         context = build_visual_prompt(event.reason, self._working_memory)
 
-        # 3. LLM 视觉推理
+        # 3. LLM visual inference (multi-image + view labels)
         orchestrator = self._orchestrator
         orchestrator.activate_context()
-        raw_response = await loop.run_in_executor(
-            None, orchestrator.infer_with_image,
-            image, SYSTEM_PROMPT, context,
-        )
+        if hasattr(orchestrator, "infer_bimanual_visual") and len(images) >= 3:
+            decision = await loop.run_in_executor(
+                None, orchestrator.infer_bimanual_visual,
+                images, context, self._working_memory,
+            )
+            raw_response = decision["raw"]
+            instruction = decision["instruction"]
+            task_name = decision["task_name"]
+        else:
+            raw_response = await loop.run_in_executor(
+                None, orchestrator.infer_with_image,
+                images[0][1], SYSTEM_PROMPT_BIMANUAL, context,
+            )
+            instruction = normalize_instruction(extract_instruction(raw_response))
+            task_name = None
 
-        # 4. 提取指令
-        instruction = extract_instruction(raw_response)
-        self._working_memory.append(f"[视觉快照] {instruction}")
+        # 4. Extract the instruction
+        self._working_memory.append(f"[Visual snapshot] {instruction.strip()}")
+        if task_name:
+            self._working_memory.append(f"[Task match] {task_name}")
 
-        # 5. 注入 VLA
+        # 5. Inject into VLA
         if self._vla_wrapper:
             self._vla_wrapper.set_instruction(instruction)
 
@@ -213,15 +244,15 @@ class AgentScheduler:
         self._state = SchedulerState.ACTING
 
     async def _handle_safety(self, event: Event) -> None:
-        """安全违规 / E-Stop → IDLE。"""
+        """Safety violation / E-Stop → IDLE."""
         self._state = SchedulerState.IDLE
         self._working_memory.append(
-            f"[安全] {event.type.value}: {getattr(event, 'reason', 'unknown')}"
+            f"[Safety] {event.type.value}: {getattr(event, 'reason', 'unknown')}"
         )
 
     async def _handle_task_complete(self, event: Event) -> None:
-        """任务完成 → IDLE，重置异常计数。"""
+        """Task complete → IDLE, reset anomaly counter."""
         self._state = SchedulerState.IDLE
         self._consecutive_anomalies = 0
-        self._working_memory.append("[任务] 完成")
-        # TODO: 触发 ChromaDB 后台异步存储经验
+        self._working_memory.append("[Task] done")
+        # TODO: trigger background asynchronous experience storage into ChromaDB

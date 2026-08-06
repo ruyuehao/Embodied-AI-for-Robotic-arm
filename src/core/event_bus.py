@@ -1,8 +1,8 @@
 """
-事件总线：基于 asyncio.Queue 的全局异步消息通道。
+Event bus: a global asynchronous message channel backed by asyncio.Queue.
 
-连接感知、决策与执行模块，解耦各组件的直接依赖。
-所有事件生产者和消费者通过此总线通信。
+Connects the perception, decision and execution modules, decoupling their direct
+dependencies. All event producers and consumers communicate through this bus.
 """
 
 import asyncio
@@ -12,15 +12,15 @@ from .event_definitions import Event
 
 class EventBus:
     """
-    全局异步事件总线。
+    Global asynchronous event bus.
 
-    使用 asyncio.Queue 实现生产者-消费者模式：
-    - 各模块通过 publish() 投递事件
-    - Scheduler 通过 consume() 消费事件
-    - stop() 投递 _STOP 哨兵，消费循环应检查并退出
+    Implements a producer-consumer pattern with asyncio.Queue:
+    - Modules post events via publish()
+    - Scheduler consumes events via consume()
+    - stop() posts the _STOP sentinel; the consume loop should check it and exit
     """
 
-    _STOP = object()  # 哨兵：停止信号
+    _STOP = object()  # Sentinel: stop signal
 
     def __init__(self, max_queue_size: int = 256):
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max_queue_size)
@@ -28,7 +28,7 @@ class EventBus:
         self._stopped: bool = False
 
     async def publish(self, event: Event) -> None:
-        """将事件投递到队列，并通知所有订阅者。"""
+        """Post an event to the queue and notify all subscribers."""
         if self._stopped:
             return
         await self._queue.put(event)
@@ -36,14 +36,14 @@ class EventBus:
             await callback(event)
 
     async def consume(self) -> Optional[Event]:
-        """阻塞等待下一个事件。返回 None 表示总线已停止。"""
+        """Block until the next event arrives. Returns None when the bus is stopped."""
         item = await self._queue.get()
         if item is self._STOP:
             return None
         return item
 
     async def consume_nonblocking(self) -> Optional[Event]:
-        """非阻塞获取事件，队列为空时返回 None。"""
+        """Get an event without blocking; returns None when the queue is empty."""
         try:
             item = self._queue.get_nowait()
             if item is self._STOP:
@@ -53,20 +53,20 @@ class EventBus:
             return None
 
     def subscribe(self, callback: Callable[[Event], Awaitable[None]]) -> None:
-        """注册事件回调。"""
+        """Register an event callback."""
         self._subscribers.append(callback)
 
     def unsubscribe(self, callback: Callable[[Event], Awaitable[None]]) -> None:
-        """取消注册事件回调。"""
+        """Unregister an event callback."""
         if callback in self._subscribers:
             self._subscribers.remove(callback)
 
     def stop(self) -> None:
-        """停止总线 — 投递哨兵到队列。"""
+        """Stop the bus — post a sentinel to the queue."""
         self._stopped = True
         self._queue.put_nowait(self._STOP)
 
     @property
     def pending_count(self) -> int:
-        """当前队列中待处理的事件数。"""
+        """Number of events currently pending in the queue."""
         return self._queue.qsize()
